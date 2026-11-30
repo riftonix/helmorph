@@ -1,0 +1,32 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: default
+  labels:
+    app.kubernetes.io/name: prototype
+    app.kubernetes.io/instance: prototype
+    helm.sh/chart: nxs-universal-chart-3.2.0
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/version: v1
+  annotations:
+spec:
+  replicas: 3
+  progressDeadlineSeconds: 600
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: prototype
+      app.kubernetes.io/instance: prototype
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: prototype
+        app.kubernetes.io/instance: prototype
+      annotations:
+    spec:
+      containers:
+        - name: app
+          image: nginx:1.27.5
+          imagePullPolicy: IfNotPresent
+          volumeMounts: []
+      volumes: []

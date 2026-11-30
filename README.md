@@ -4,6 +4,30 @@ Converts plain Kubernetes manifests into values.yaml for a universal Helm chart 
 
 Helmorph reads a set of kubectl manifests, generates chart values, and verifies the result by rendering the target chart with the generated values and comparing the rendered resource set against the input.
 
+## Quick start
+
+Pull the NXS chart archive:
+
+```sh
+helm pull oci://registry.nixys.ru/nuc/nxs-universal-chart --version 3.2.0 --destination testdata
+```
+
+Build `helmorph`:
+
+```sh
+go build -o ./helmorph ./cmd/helmorph
+```
+
+Convert the baseline Deployment:
+
+```sh
+./helmorph convert \
+  --chart testdata/nxs-universal-chart-3.2.0.tgz \
+  --release-name prototype \
+  --namespace default \
+  testdata/baseline-deployment.yaml
+```
+
 ## How it works
 
 ```text
