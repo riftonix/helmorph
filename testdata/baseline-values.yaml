@@ -1,0 +1,8 @@
+releasePrefix: "-"
+deployments:
+  web:
+    replicas: 3
+    containers:
+      app:
+        image: nginx
+        imageTag: "1.27.5"

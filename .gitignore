@@ -11,6 +11,12 @@
 # Test binary, built with `go test -c`
 *.test
 
+# Local application binary
+/helmorph
+
+# Downloaded Helm chart archives
+*.tgz
+
 # Code coverage profiles and other test artifacts
 *.out
 coverage.html
