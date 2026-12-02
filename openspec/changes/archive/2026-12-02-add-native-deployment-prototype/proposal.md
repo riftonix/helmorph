@@ -9,6 +9,7 @@ Helmorph describes how to convert Kubernetes manifests into verified Helm values
 ### Scope
 
 - Add `helmorph convert` for a single `apps/v1 Deployment` manifest with one container and one pinned version of `nxs-universal-chart`.
+- Remove `--namespace` from `helmorph convert` and use the namespace declared in the input Deployment, defaulting to `default`.
 - Emit native values only after a successful render and comparison of the full resource set against the input.
 
 ### Non-Goals

@@ -14,3 +14,4 @@
 
 - [x] 3.1 Wire the conversion into `./cmd/helmorph`, add the arguments from the design, and document them in `--help`. Verify that `go build ./cmd/helmorph` succeeds and that an unsupported chart version is rejected.
 - [x] 3.2 Test the CLI end to end with a local NXS archive: the baseline Deployment exits with code `0` and emits verified YAML to `stdout`; the variant with a changed selector exits with a nonzero code, leaves `stdout` empty, and reports a diagnostic in `stderr`.
+- [x] 3.3 Remove `--namespace` from CLI parsing, `--help`, and the README quick start. Derive the namespace from the input Deployment, defaulting to `default`. Test the updated quick start, a non-default namespace, a missing or empty namespace, and rejection of the removed flag.

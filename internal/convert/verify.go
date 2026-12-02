@@ -5,8 +5,49 @@ import (
 	"reflect"
 	"sort"
 
+	"helm.sh/helm/v3/pkg/chart"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
+
+// VerifyValues renders supplied values and compares the full result with the reference Deployment.
+func VerifyValues(chartPath string, valuesYAML, referenceYAML []byte, releaseName string) error {
+	loaded, err := LoadChart(chartPath)
+	if err != nil {
+		return err
+	}
+	reference, err := readDeployment(referenceYAML)
+	if err != nil {
+		return fmt.Errorf("reference Deployment: %w", err)
+	}
+	return renderAndVerify(loaded, valuesYAML, reference, releaseName)
+}
+
+func renderAndVerify(loaded *chart.Chart, valuesYAML []byte, reference *unstructured.Unstructured, releaseName string) error {
+	rawNamespace, _, err := unstructured.NestedFieldNoCopy(reference.Object, "metadata", "namespace")
+	if err != nil {
+		return fmt.Errorf("read metadata.namespace: %w", err)
+	}
+	namespace, isString := rawNamespace.(string)
+	if rawNamespace != nil && !isString {
+		return fmt.Errorf("metadata.namespace must be a string, got %T", rawNamespace)
+	}
+	if namespace == "" {
+		namespace = metav1.NamespaceDefault
+		reference = reference.DeepCopy()
+		reference.SetNamespace(namespace)
+	}
+
+	renderedYAML, err := Render(loaded, valuesYAML, releaseName, namespace)
+	if err != nil {
+		return err
+	}
+	rendered, err := DecodeResources(renderedYAML)
+	if err != nil {
+		return fmt.Errorf("read rendered resources: %w", err)
+	}
+	return Verify(reference, rendered)
+}
 
 // Verify compares the complete rendered resource set with one input Deployment.
 func Verify(input *unstructured.Unstructured, rendered []*unstructured.Unstructured) error {

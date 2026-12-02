@@ -10,6 +10,17 @@ import (
 
 // ReadSingleDeployment reads exactly one supported Deployment.
 func ReadSingleDeployment(data []byte) (*unstructured.Unstructured, error) {
+	resource, err := readDeployment(data)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateNativeDeployment(resource); err != nil {
+		return nil, err
+	}
+	return resource, nil
+}
+
+func readDeployment(data []byte) (*unstructured.Unstructured, error) {
 	resources, err := DecodeResources(data)
 	if err != nil {
 		return nil, fmt.Errorf("read input: %w", err)
@@ -28,35 +39,39 @@ func ReadSingleDeployment(data []byte) (*unstructured.Unstructured, error) {
 	if resource.GetName() == "" {
 		return nil, fmt.Errorf("metadata.name is required")
 	}
+	return resource, nil
+}
+
+func validateNativeDeployment(resource *unstructured.Unstructured) error {
 	if _, found, err := unstructured.NestedFieldNoCopy(resource.Object, "spec", "replicas"); err != nil {
-		return nil, fmt.Errorf("read spec.replicas: %w", err)
+		return fmt.Errorf("read spec.replicas: %w", err)
 	} else if !found {
-		return nil, fmt.Errorf("spec.replicas must be set explicitly")
+		return fmt.Errorf("spec.replicas must be set explicitly")
 	}
 
 	containers, found, err := unstructured.NestedSlice(resource.Object, "spec", "template", "spec", "containers")
 	if err != nil {
-		return nil, fmt.Errorf("read spec.template.spec.containers: %w", err)
+		return fmt.Errorf("read spec.template.spec.containers: %w", err)
 	}
 	if !found || len(containers) != 1 {
-		return nil, fmt.Errorf("spec.template.spec.containers must contain exactly one container")
+		return fmt.Errorf("spec.template.spec.containers must contain exactly one container")
 	}
 	container, ok := containers[0].(map[string]any)
 	if !ok {
-		return nil, fmt.Errorf("spec.template.spec.containers[0] must be an object")
+		return fmt.Errorf("spec.template.spec.containers[0] must be an object")
 	}
 	name, ok := container["name"].(string)
 	if !ok || name == "" {
-		return nil, fmt.Errorf("spec.template.spec.containers[0].name is required")
+		return fmt.Errorf("spec.template.spec.containers[0].name is required")
 	}
 	image, ok := container["image"].(string)
 	if !ok || image == "" {
-		return nil, fmt.Errorf("spec.template.spec.containers[0].image is required")
+		return fmt.Errorf("spec.template.spec.containers[0].image is required")
 	}
 	if _, _, err := splitImageTag(image); err != nil {
-		return nil, fmt.Errorf("spec.template.spec.containers[0].image: %w", err)
+		return fmt.Errorf("spec.template.spec.containers[0].image: %w", err)
 	}
-	return resource, nil
+	return nil
 }
 
 func splitImageTag(image string) (string, string, error) {
@@ -91,7 +106,7 @@ func resourceIdentity(resource *unstructured.Unstructured) string {
 }
 
 // Convert generates values and returns them only after render verification.
-func Convert(chartPath string, manifest []byte, releaseName, namespace string) ([]byte, error) {
+func Convert(chartPath string, manifest []byte, releaseName string) ([]byte, error) {
 	loaded, err := LoadChart(chartPath)
 	if err != nil {
 		return nil, err
@@ -108,15 +123,7 @@ func Convert(chartPath string, manifest []byte, releaseName, namespace string) (
 	if err != nil {
 		return nil, err
 	}
-	renderedYAML, err := Render(loaded, valuesYAML, releaseName, namespace)
-	if err != nil {
-		return nil, err
-	}
-	rendered, err := DecodeResources(renderedYAML)
-	if err != nil {
-		return nil, fmt.Errorf("read rendered resources: %w", err)
-	}
-	if err := Verify(input, rendered); err != nil {
+	if err := renderAndVerify(loaded, valuesYAML, input, releaseName); err != nil {
 		return nil, err
 	}
 	return valuesYAML, nil
