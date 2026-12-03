@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	cuelang.org/go v0.18.0
 	github.com/alecthomas/kong v1.17.0
-	github.com/google/go-cmp v0.7.1-0.20261029223239-5deca1c7dab7
+	github.com/google/go-cmp v0.7.1-0.20261113204449-d48f6b5daa4a
 	github.com/google/renameio/v2 v2.0.2
 	github.com/opencontainers/image-spec v1.1.1
 	helm.sh/helm/v4 v4.3.2
