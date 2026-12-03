@@ -1,9 +1,10 @@
-package convert
+package ocichart
 
 import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -17,70 +18,88 @@ import (
 	"testing"
 
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
-	"helm.sh/helm/v3/pkg/registry"
+	helmregistry "helm.sh/helm/v4/pkg/registry"
 )
 
 const testChartConfig = `{"name":"nxs-universal-chart","version":"3.2.5"}`
 
-func TestParseChartSource(t *testing.T) {
+func TestParseSource(t *testing.T) {
+	t.Parallel()
+
 	valid := map[string]string{
 		"":                            "oci://registry.nixys.ru/nuc/nxs-universal-chart:3.2.5",
-		defaultChartSource:            defaultChartSource + ":3.2.5",
-		defaultChartSource + ":3.2.5": defaultChartSource + ":3.2.5",
+		DefaultChartSource:            DefaultChartSource + ":3.2.5",
+		DefaultChartSource + ":3.2.5": DefaultChartSource + ":3.2.5",
 		"oci://registry.example.com:5000/charts/appchart":  "oci://registry.example.com:5000/charts/appchart:3.2.5",
 		"oci://registry.example.com/charts/appchart:3.2.5": "oci://registry.example.com/charts/appchart:3.2.5",
 	}
 	for input, expected := range valid {
-		actual, err := ParseChartSource(input)
+		actual, err := ParseSource(input)
 		if err != nil {
-			t.Errorf("ParseChartSource(%q): %v", input, err)
-		} else if actual != expected {
-			t.Errorf("ParseChartSource(%q) = %q, want %q", input, actual, expected)
+			t.Errorf("ParseSource(%q): %v", input, err)
+		} else if actual.String() != expected {
+			t.Errorf("ParseSource(%q) = %q, want %q", input, actual.String(), expected)
 		}
 	}
+
 	invalid := []string{
 		" ", "chart.tgz", "https://registry.example.com/charts/appchart",
 		"oci://", "oci://registry.example.com", "oci://registry.example.com/app:3.2.0",
 		"oci://user:password@registry.example.com/app", "oci://registry.example.com/app@sha256:abc",
 		"oci://registry.example.com/app?version=3.2.5", "oci://registry.example.com/app#tag",
-		"oci://registry.example.com/app:3.2.5 ",
+		"oci://registry.example.com/app:3.2.5 ", "oci://registry.example.com/app/:",
 	}
 	for _, input := range invalid {
-		if _, err := ParseChartSource(input); err == nil {
-			t.Errorf("ParseChartSource(%q) unexpectedly succeeded", input)
+		if _, err := ParseSource(input); !errors.Is(err, ErrInvalidSource) {
+			t.Errorf("ParseSource(%q) = %v, want ErrInvalidSource", input, err)
 		}
+	}
+
+	var decoded Source
+	if err := decoded.UnmarshalText([]byte("")); !errors.Is(err, ErrInvalidSource) {
+		t.Fatalf("UnmarshalText empty = %v, want ErrInvalidSource", err)
+	}
+	if err := decoded.UnmarshalText([]byte("oci://registry.example.com/charts/appchart")); err != nil {
+		t.Fatalf("UnmarshalText valid: %v", err)
+	}
+	if decoded.String() != "oci://registry.example.com/charts/appchart:3.2.5" {
+		t.Fatalf("UnmarshalText = %q", decoded.String())
 	}
 }
 
-func TestLoadChartFetchesAnonymousAndCachesBySource(t *testing.T) {
+func TestLoadFetchesAnonymousAndCachesBySource(t *testing.T) {
+	t.Parallel()
+
 	registryServer := newTestChartRegistry(t)
 	server := httptest.NewTLSServer(registryServer)
 	registryServer.tokenURL = server.URL + "/token"
 	t.Cleanup(server.Close)
-	restore := useTestChartCache(t)
-	t.Cleanup(restore)
-	originalVerify := verifyChartChecksum
-	verifyChartChecksum = func(archive []byte, reference string) error {
-		actual := fmt.Sprintf("%x", sha256.Sum256(archive))
-		expected := fmt.Sprintf("%x", sha256.Sum256(minimalChartArchive(t)))
-		if actual != expected {
-			return fmt.Errorf("test chart integrity check failed for %q", reference)
-		}
-		return nil
-	}
-	t.Cleanup(func() { verifyChartChecksum = originalVerify })
-	pullChart = func(reference string) ([]byte, error) {
-		httpClient := server.Client()
-		httpClient.Timeout = 0
-		return pullChartWithClient(reference, httpClient)
+
+	archive := minimalChartArchive(t)
+	expectedDigest := fmt.Sprintf("%x", sha256.Sum256(archive))
+	cacheDir := filepath.Join(t.TempDir(), "charts")
+	loader := &Loader{
+		CacheDir:   cacheDir,
+		HTTPClient: server.Client(),
+		VerifyChecksum: func(data []byte, reference string) error {
+			if fmt.Sprintf("%x", sha256.Sum256(data)) != expectedDigest {
+				return fmt.Errorf("%w for %q", ErrChartIntegrity, reference)
+			}
+			return nil
+		},
 	}
 
-	source := "oci://" + strings.TrimPrefix(server.URL, "https://") + "/charts/nxs-universal-chart"
-	loaded, err := LoadChart(source)
+	rawSource := "oci://" + strings.TrimPrefix(server.URL, "https://") + "/charts/nxs-universal-chart"
+	source, err := ParseSource(rawSource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	loaded, err := loader.Load(ctx, source)
 	if err != nil {
 		t.Fatalf("first load: %v", err)
 	}
-	if loaded.Metadata.Name != supportedChartName || loaded.Metadata.Version != supportedChartVersion {
+	if loaded.Metadata.Name != SupportedChartName || loaded.Metadata.Version != SupportedChartVersion {
 		t.Fatalf("unexpected chart metadata: %#v", loaded.Metadata)
 	}
 	if calls := registryServer.pulls.Load(); calls != 1 {
@@ -97,32 +116,43 @@ func TestLoadChartFetchesAnonymousAndCachesBySource(t *testing.T) {
 			t.Fatalf("registry received non-bearer authorization: %q", authorization)
 		}
 	}
-	entries, err := os.ReadDir(chartCacheDir())
+	entries, err := os.ReadDir(cacheDir)
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("expected one cached archive, got %d, err %v", len(entries), err)
 	}
 
-	if _, err := LoadChart(source + ":3.2.5"); err != nil {
+	taggedSource, err := ParseSource(rawSource + ":3.2.5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loader.Load(ctx, taggedSource); err != nil {
 		t.Fatalf("load explicitly tagged source: %v", err)
 	}
 	if calls := registryServer.pulls.Load(); calls != 1 {
 		t.Fatalf("tagged source fetched a second time, calls %d", calls)
 	}
-	registryServer.closed = true
-	if _, err := LoadChart(source); err != nil {
+
+	registryServer.closed.Store(true)
+	if _, err := loader.Load(ctx, source); err != nil {
 		t.Fatalf("warm cache should work without the registry: %v", err)
 	}
-	otherSource := strings.Replace(source, "/charts/", "/mirror/", 1)
-	if _, err := LoadChart(otherSource); err == nil || !strings.Contains(err.Error(), "503") {
+
+	otherSource, err := ParseSource(strings.Replace(rawSource, "/charts/", "/mirror/", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loader.Load(ctx, otherSource); err == nil || !strings.Contains(err.Error(), "503") {
 		t.Fatalf("another source must not use the first source's cache: %v", err)
 	}
-	entries, err = os.ReadDir(chartCacheDir())
+	entries, err = os.ReadDir(cacheDir)
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("unexpected cached entries after failed fetch: %d, err %v", len(entries), err)
 	}
 }
 
-func TestLoadChartRecoversFromInvalidCache(t *testing.T) {
+func TestLoadRecoversFromInvalidCache(t *testing.T) {
+	t.Parallel()
+
 	for _, test := range []struct {
 		name    string
 		invalid func([]byte) []byte
@@ -131,51 +161,78 @@ func TestLoadChartRecoversFromInvalidCache(t *testing.T) {
 		{name: "incomplete", invalid: func(archive []byte) []byte { return archive[:len(archive)/2] }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			restore := useTestChartCache(t)
-			t.Cleanup(restore)
-			originalVerify := verifyChartChecksum
-			verifyChartChecksum = func([]byte, string) error { return nil }
-			t.Cleanup(func() { verifyChartChecksum = originalVerify })
-			calls := 0
-			pullChart = func(string) ([]byte, error) {
-				calls++
-				return minimalChartArchive(t), nil
+			t.Parallel()
+
+			registryServer := newTestChartRegistry(t)
+			server := httptest.NewTLSServer(registryServer)
+			registryServer.tokenURL = server.URL + "/token"
+			t.Cleanup(server.Close)
+
+			cacheDir := filepath.Join(t.TempDir(), "charts")
+			if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+				t.Fatal(err)
 			}
-			source, err := parseChartSource("")
+			rawSource := "oci://" + strings.TrimPrefix(server.URL, "https://") + "/charts/nxs-universal-chart"
+			source, err := ParseSource(rawSource)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := os.MkdirAll(chartCacheDir(), 0o755); err != nil {
+			archive := minimalChartArchive(t)
+			expectedDigest := fmt.Sprintf("%x", sha256.Sum256(archive))
+			path := filepath.Join(cacheDir, source.CacheKey()+".tgz")
+			if err := os.WriteFile(path, test.invalid(archive), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			path := filepath.Join(chartCacheDir(), source.cacheKey()+".tgz")
-			if err := os.WriteFile(path, test.invalid(minimalChartArchive(t)), 0o600); err != nil {
+
+			loader := &Loader{
+				CacheDir:   cacheDir,
+				HTTPClient: server.Client(),
+				VerifyChecksum: func(data []byte, reference string) error {
+					if fmt.Sprintf("%x", sha256.Sum256(data)) != expectedDigest {
+						return fmt.Errorf("%w for %q", ErrChartIntegrity, reference)
+					}
+					return nil
+				},
+			}
+
+			ctx := context.Background()
+			if _, err := loader.Load(ctx, source); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := LoadChart(""); err != nil {
-				t.Fatal(err)
-			}
-			if calls != 1 {
+			if calls := registryServer.pulls.Load(); calls != 1 {
 				t.Fatalf("expected one replacement download, got %d", calls)
 			}
-			if _, err := LoadChart(""); err != nil {
+			if _, err := loader.Load(ctx, source); err != nil {
 				t.Fatal(err)
 			}
-			if calls != 1 {
+			if calls := registryServer.pulls.Load(); calls != 1 {
 				t.Fatalf("valid replacement was not cached, calls %d", calls)
 			}
 		})
 	}
 }
 
-func TestLoadChartRejectsUnexpectedArchive(t *testing.T) {
-	restore := useTestChartCache(t)
-	t.Cleanup(restore)
-	pullChart = func(string) ([]byte, error) { return []byte("unexpected"), nil }
-	if _, err := LoadChart(""); err == nil || !strings.Contains(err.Error(), "chart integrity check failed") {
-		t.Fatalf("expected an integrity error, got %v", err)
+func TestLoadRejectsUnexpectedArchive(t *testing.T) {
+	t.Parallel()
+
+	registryServer := newTestChartRegistry(t)
+	server := httptest.NewTLSServer(registryServer)
+	registryServer.tokenURL = server.URL + "/token"
+	t.Cleanup(server.Close)
+
+	cacheDir := filepath.Join(t.TempDir(), "charts")
+	loader := &Loader{
+		CacheDir:   cacheDir,
+		HTTPClient: server.Client(),
 	}
-	entries, err := os.ReadDir(chartCacheDir())
+	source, err := ParseSource("oci://" + strings.TrimPrefix(server.URL, "https://") + "/charts/nxs-universal-chart")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loader.Load(context.Background(), source); !errors.Is(err, ErrChartIntegrity) {
+		t.Fatalf("expected ErrChartIntegrity, got %v", err)
+	}
+	entries, err := os.ReadDir(cacheDir)
 	if err != nil && !os.IsNotExist(err) {
 		t.Fatal(err)
 	}
@@ -184,28 +241,30 @@ func TestLoadChartRejectsUnexpectedArchive(t *testing.T) {
 	}
 }
 
-func TestLoadChartPullFailure(t *testing.T) {
-	restore := useTestChartCache(t)
-	t.Cleanup(restore)
-	expected := errors.New("anonymous access denied")
-	pullChart = func(string) ([]byte, error) { return nil, expected }
-	if _, err := LoadChart(""); !errors.Is(err, expected) {
-		t.Fatalf("expected retrieval error, got %v", err)
-	}
-}
+func TestLoadPullFailureAndCancellation(t *testing.T) {
+	t.Parallel()
 
-func useTestChartCache(t *testing.T) func() {
-	t.Helper()
-	originalCacheDir := chartCacheDir
-	originalPull := pullChart
-	directory := filepath.Join(t.TempDir(), "charts")
-	if err := os.MkdirAll(directory, 0o755); err != nil {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "denied", http.StatusUnauthorized)
+	}))
+	server.Close()
+
+	loader := &Loader{
+		CacheDir:   filepath.Join(t.TempDir(), "charts"),
+		HTTPClient: server.Client(),
+	}
+	source, err := ParseSource("oci://" + strings.TrimPrefix(server.URL, "https://") + "/charts/nxs-universal-chart")
+	if err != nil {
 		t.Fatal(err)
 	}
-	chartCacheDir = func() string { return directory }
-	return func() {
-		chartCacheDir = originalCacheDir
-		pullChart = originalPull
+	if _, err := loader.Load(context.Background(), source); err == nil || !strings.Contains(err.Error(), "retrieve chart") {
+		t.Fatalf("expected retrieval error, got %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := loader.Load(ctx, source); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }
 
@@ -216,7 +275,7 @@ type testRegistry struct {
 	tokenRequests    atomic.Int32
 	authorizationsMu sync.Mutex
 	authorizations   []string
-	closed           bool
+	closed           atomic.Bool
 }
 
 var errTestRegistryClosed = errors.New("test registry is unavailable")
@@ -228,9 +287,9 @@ func newTestChartRegistry(t *testing.T) *testRegistry {
 	digest := fmt.Sprintf("sha256:%x", sha256.Sum256(archive))
 	configDigest := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(testChartConfig)))
 	manifest := fmt.Sprintf(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"%s","digest":"%s","size":%d},"layers":[{"mediaType":"%s","digest":"%s","size":%d}]}`,
-		registry.ConfigMediaType, configDigest, len(testChartConfig), registry.ChartLayerMediaType, digest, len(archive))
+		helmregistry.ConfigMediaType, configDigest, len(testChartConfig), helmregistry.ChartLayerMediaType, digest, len(archive))
 	registryServer.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if registryServer.closed {
+		if registryServer.closed.Load() {
 			http.Error(w, errTestRegistryClosed.Error(), http.StatusServiceUnavailable)
 			return
 		}

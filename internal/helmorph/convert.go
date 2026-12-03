@@ -1,0 +1,67 @@
+package helmorph
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/riftonix/helmorph/internal/ocichart"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"sigs.k8s.io/yaml"
+)
+
+// ReadSingleDeployment reads and validates one apps/v1 Deployment with metadata.name.
+func ReadSingleDeployment(data []byte) (*unstructured.Unstructured, error) {
+	resources, err := DecodeResources(data)
+	if err != nil {
+		return nil, fmt.Errorf("read input: %w", err)
+	}
+	if len(resources) == 0 {
+		return nil, errors.New("input contains no resources")
+	}
+	if len(resources) != 1 {
+		return nil, fmt.Errorf("input must contain exactly one resource, found %d; second resource is %s", len(resources), resourceIdentity(resources[1]))
+	}
+	resource := resources[0]
+	if resource.GetAPIVersion() != "apps/v1" || resource.GetKind() != "Deployment" {
+		return nil, fmt.Errorf("unsupported input %s: expected apps/v1 Deployment", resourceIdentity(resource))
+	}
+	if resource.GetName() == "" {
+		return nil, errors.New("metadata.name is required")
+	}
+	return resource, nil
+}
+
+func resourceIdentity(resource *unstructured.Unstructured) string {
+	return fmt.Sprintf("%s %s/%s %s",
+		cmp.Or(resource.GetAPIVersion(), "<unknown-apiVersion>"),
+		cmp.Or(resource.GetNamespace(), "<default>"),
+		cmp.Or(resource.GetName(), "<unnamed>"),
+		cmp.Or(resource.GetKind(), "<unknown-kind>"),
+	)
+}
+
+// Convert generates native Helm values and returns them only after render verification.
+func Convert(ctx context.Context, loader *ocichart.Loader, source ocichart.Source, manifest []byte, releaseName string) ([]byte, error) {
+	loaded, err := loader.Load(ctx, source)
+	if err != nil {
+		return nil, err
+	}
+	input, err := ReadSingleDeployment(manifest)
+	if err != nil {
+		return nil, err
+	}
+	values, err := nativeValues(input)
+	if err != nil {
+		return nil, fmt.Errorf("convert Deployment: %w", err)
+	}
+	if err := renderAndVerify(loaded, values, input, releaseName); err != nil {
+		return nil, err
+	}
+	output, err := yaml.Marshal(values)
+	if err != nil {
+		return nil, fmt.Errorf("serialize values: %w", err)
+	}
+	return output, nil
+}

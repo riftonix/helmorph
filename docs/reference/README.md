@@ -5,6 +5,8 @@ helmorph convert [--chart-source SOURCE] --release-name NAME DEPLOYMENT
 helmorph verify [--chart-source SOURCE] --release-name NAME --values VALUES --reference DEPLOYMENT
 ```
 
+Use `--` for long flags. Run `helmorph --help` or `helmorph <command> --help` to display help on `stdout`.
+
 Both commands use `oci://registry.nixys.ru/nuc/nxs-universal-chart:3.2.5` by default. `SOURCE` selects an OCI repository with an optional `:3.2.5` tag; an omitted tag resolves to `3.2.5`. Local chart archives and the former `--chart` flag are not supported.
 
 The first render anonymously fetches the chart, verifies its archive checksum and metadata, and saves it under `os.UserCacheDir()/helmorph/charts/`. A verified cached archive is reused without registry access. Each resolved OCI source has a separate cache entry.
@@ -16,5 +18,4 @@ Both commands require a YAML file containing exactly one `apps/v1 Deployment`. R
 | Code | Meaning |
 | --- | --- |
 | `0` | Success. |
-| `1` | Chart resolution, input, rendering, or comparison error. See `stderr`. |
-| `2` | Invalid command-line arguments. |
+| Nonzero | Invalid arguments or a chart resolution, input, rendering, or comparison error. See `stderr`. |

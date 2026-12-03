@@ -1,155 +1,116 @@
 package main
 
 import (
-	"errors"
-	"flag"
+	"context"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
+	"syscall"
 
-	"github.com/riftonix/helmorph/internal/convert"
+	"github.com/alecthomas/kong"
+	"github.com/riftonix/helmorph/internal/helmorph"
+	"github.com/riftonix/helmorph/internal/ocichart"
 )
 
+type cliOptions struct {
+	Convert convertCmd `cmd:"" help:"Convert one apps/v1 Deployment with explicit spec.replicas and one tagged container image to verified native YAML values on stdout. The pinned chart is fetched anonymously on first use and cached."`
+	Verify  verifyCmd  `cmd:"" help:"Check whether Helm values reproduce a reference apps/v1 Deployment. Diagnostics are written to stderr; stdout stays empty."`
+}
+
+type chartFlags struct {
+	ChartSource ocichart.Source `name:"chart-source" placeholder:"SOURCE" help:"OCI chart source, optionally tagged :3.2.5 (default: official NXS registry)."`
+	ReleaseName string          `name:"release-name" required:"" help:"Helm release name used for rendering and verification."`
+}
+
+type convertCmd struct {
+	chartFlags
+	Manifest string `arg:"" name:"manifest.yaml" help:"Path to one YAML file containing an apps/v1 Deployment."`
+}
+
+type verifyCmd struct {
+	chartFlags
+	Values    string `required:"" help:"Path to one YAML file containing Helm values."`
+	Reference string `required:"" help:"Path to one YAML file containing the reference apps/v1 Deployment."`
+}
+
+type runEnv struct {
+	ctx    context.Context
+	stdout io.Writer
+	loader *ocichart.Loader
+}
+
+type exitSentinel int
+
 func main() {
-	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
+	stop()
+	os.Exit(code)
 }
 
-func run(args []string, stdout, stderr io.Writer) int {
-	if len(args) == 0 {
-		printRootUsage(stderr)
-		return 2
-	}
-	switch args[0] {
-	case "convert":
-		return runConvert(args[1:], stdout, stderr)
-	case "verify":
-		return runVerify(args[1:], stderr)
-	case "help", "-h", "--help":
-		printRootUsage(stdout)
-		return 0
-	default:
-		fmt.Fprintf(stderr, "unknown command %q\n", args[0])
-		printRootUsage(stderr)
-		return 2
-	}
-}
-
-func runConvert(args []string, stdout, stderr io.Writer) int {
-	flags := flag.NewFlagSet("helmorph convert", flag.ContinueOnError)
-	flags.SetOutput(stderr)
-	chartSource := flags.String("chart-source", "", "OCI chart source, optionally tagged :3.2.5 (default: official NXS registry)")
-	releaseName := flags.String("release-name", "", "Helm release name used for rendering and verification (required)")
-	flags.Usage = func() {
-		fmt.Fprintln(flags.Output(), "Usage:")
-		fmt.Fprintln(flags.Output(), "  helmorph convert [--chart-source oci://registry.example.com/charts/nxs-universal-chart] --release-name prototype ./deployment.yaml")
-		fmt.Fprintln(flags.Output(), "\nConvert one apps/v1 Deployment with explicit spec.replicas and one explicitly tagged container image.")
-		fmt.Fprintln(flags.Output(), "Rendering uses the Deployment's metadata.namespace, or default if unset.")
-		fmt.Fprintln(flags.Output(), "Verified native YAML values are written to stdout. The pinned chart is fetched anonymously on first use and cached. No Kubernetes access or external helm/cue binary is used.")
-		fmt.Fprintln(flags.Output(), "\nOptions:")
-		flags.PrintDefaults()
-	}
-	if err := flags.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
-		}
-		return 2
-	}
-	if *releaseName == "" || flags.NArg() != 1 {
-		fmt.Fprintln(stderr, "--release-name is required, with exactly one input YAML file")
-		flags.Usage()
-		return 2
-	}
-	if err := validateChartSourceFlag(flags, *chartSource); err != nil {
-		fmt.Fprintf(stderr, "chart source: %v\n", err)
-		return 2
-	}
-
-	manifest, err := os.ReadFile(flags.Arg(0))
-	if err != nil {
-		fmt.Fprintf(stderr, "read input %q: %v\n", flags.Arg(0), err)
-		return 1
-	}
-	values, err := convert.Convert(*chartSource, manifest, *releaseName)
-	if err != nil {
-		fmt.Fprintf(stderr, "convert: %v\n", err)
-		return 1
-	}
-	if _, err := stdout.Write(values); err != nil {
-		fmt.Fprintf(stderr, "write values: %v\n", err)
-		return 1
-	}
-	return 0
-}
-
-func validateChartSourceFlag(flags *flag.FlagSet, raw string) error {
-	if raw == "" {
-		explicitlySet := false
-		flags.Visit(func(current *flag.Flag) {
-			if current.Name == "chart-source" {
-				explicitlySet = true
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exit int) {
+	defer func() {
+		if r := recover(); r != nil {
+			if code, ok := r.(exitSentinel); ok {
+				exit = int(code)
+				return
 			}
-		})
-		if explicitlySet {
-			return errors.New("chart source must not be empty")
+			panic(r)
 		}
-	}
-	_, err := convert.ParseChartSource(raw)
-	return err
-}
+	}()
 
-func printRootUsage(output io.Writer) {
-	fmt.Fprintln(output, "Usage: helmorph <command> [options]")
-	fmt.Fprintln(output, "\nCommands:")
-	fmt.Fprintln(output, "  convert  Convert one Kubernetes Deployment to verified native NXS values")
-	fmt.Fprintln(output, "  verify   Check whether Helm values reproduce a reference Deployment")
-	fmt.Fprintln(output, "\nRun 'helmorph <command> --help' for command options.")
-}
-
-func runVerify(args []string, stderr io.Writer) int {
-	flags := flag.NewFlagSet("helmorph verify", flag.ContinueOnError)
-	flags.SetOutput(stderr)
-	chartSource := flags.String("chart-source", "", "OCI chart source, optionally tagged :3.2.5 (default: official NXS registry)")
-	releaseName := flags.String("release-name", "", "Helm release name used for rendering (required)")
-	valuesPath := flags.String("values", "", "path to one YAML file containing Helm values (required)")
-	referencePath := flags.String("reference", "", "path to one YAML file containing the reference apps/v1 Deployment (required)")
-	flags.Usage = func() {
-		fmt.Fprintln(flags.Output(), "Usage:")
-		fmt.Fprintln(flags.Output(), "  helmorph verify [--chart-source oci://registry.example.com/charts/nxs-universal-chart] --release-name prototype --values values.yaml --reference deployment.yaml")
-		fmt.Fprintln(flags.Output(), "\nRendering uses the reference Deployment's metadata.namespace, or default if unset.")
-		fmt.Fprintln(flags.Output(), "\nExit codes: 0 if the rendered resources match, 1 on verification error, 2 on invalid arguments.")
-		fmt.Fprintln(flags.Output(), "Diagnostics are written to stderr. No values are written to stdout or to a file.")
-		fmt.Fprintln(flags.Output(), "\nOptions:")
-		flags.PrintDefaults()
-	}
-	if err := flags.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
-		}
-		return 2
-	}
-	if *releaseName == "" || *valuesPath == "" || *referencePath == "" || flags.NArg() != 0 {
-		fmt.Fprintln(stderr, "--release-name, --values, and --reference are required; positional arguments are not accepted")
-		flags.Usage()
-		return 2
-	}
-	if err := validateChartSourceFlag(flags, *chartSource); err != nil {
-		fmt.Fprintf(stderr, "chart source: %v\n", err)
-		return 2
-	}
-
-	values, err := os.ReadFile(*valuesPath)
+	var cli cliOptions
+	parser, err := kong.New(
+		&cli,
+		kong.Name("helmorph"),
+		kong.Description("Convert Kubernetes manifests to verified NXS Helm values without Kubernetes access or external helm/cue binaries."),
+		kong.Writers(stdout, stderr),
+		kong.Exit(func(code int) { panic(exitSentinel(code)) }),
+	)
 	if err != nil {
-		fmt.Fprintf(stderr, "read values %q: %v\n", *valuesPath, err)
+		fmt.Fprintf(stderr, "helmorph: %v\n", err)
 		return 1
 	}
-	reference, err := os.ReadFile(*referencePath)
+
+	kctx, err := parser.Parse(args)
 	if err != nil {
-		fmt.Fprintf(stderr, "read reference %q: %v\n", *referencePath, err)
+		fmt.Fprintf(stderr, "helmorph: %v\n", err)
 		return 1
 	}
-	if err := convert.VerifyValues(*chartSource, values, reference, *releaseName); err != nil {
-		fmt.Fprintf(stderr, "verify: %v\n", err)
+	if err := kctx.Run(&runEnv{ctx: ctx, stdout: stdout, loader: ocichart.DefaultLoader()}); err != nil {
+		fmt.Fprintf(stderr, "helmorph: %v\n", err)
 		return 1
 	}
 	return 0
+}
+
+func (c *convertCmd) Run(env *runEnv) error {
+	manifest, err := os.ReadFile(c.Manifest)
+	if err != nil {
+		return fmt.Errorf("read input %q: %w", c.Manifest, err)
+	}
+	values, err := helmorph.Convert(env.ctx, env.loader, c.ChartSource, manifest, c.ReleaseName)
+	if err != nil {
+		return fmt.Errorf("convert: %w", err)
+	}
+	if _, err := env.stdout.Write(values); err != nil {
+		return fmt.Errorf("write values: %w", err)
+	}
+	return nil
+}
+
+func (c *verifyCmd) Run(env *runEnv) error {
+	values, err := os.ReadFile(c.Values)
+	if err != nil {
+		return fmt.Errorf("read values %q: %w", c.Values, err)
+	}
+	reference, err := os.ReadFile(c.Reference)
+	if err != nil {
+		return fmt.Errorf("read reference %q: %w", c.Reference, err)
+	}
+	if err := helmorph.VerifyValues(env.ctx, env.loader, c.ChartSource, values, reference, c.ReleaseName); err != nil {
+		return fmt.Errorf("verify: %w", err)
+	}
+	return nil
 }

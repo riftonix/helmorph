@@ -8,12 +8,12 @@ import (
 input: {
 	apiVersion: "apps/v1"
 	kind:       "Deployment"
-	metadata: name: string
+	metadata: name: string & !=""
 	spec: {
 		replicas: int
 		template: spec: containers: [{
-			name:  string
-			image: string
+			name:  string & !=""
+			image: string & =~"^([^@]+/)?[^/:@]+:[^/:@]+$"
 		}]
 	}
 }
