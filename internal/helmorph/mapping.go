@@ -1,8 +1,9 @@
-package convert
+package helmorph
 
 import (
 	_ "embed"
 	"fmt"
+	"sync"
 
 	"cuelang.org/go/cue"
 	"cuelang.org/go/cue/cuecontext"
@@ -12,9 +13,19 @@ import (
 //go:embed rules/deployment.cue
 var deploymentRule string
 
+var (
+	cueMu              sync.Mutex
+	compiledDeployment = sync.OnceValue(func() cue.Value {
+		cueCtx := cuecontext.New()
+		return cueCtx.CompileString(deploymentRule)
+	})
+)
+
 func nativeValues(input *unstructured.Unstructured) (map[string]any, error) {
-	context := cuecontext.New()
-	program := context.CompileString(deploymentRule)
+	cueMu.Lock()
+	defer cueMu.Unlock()
+
+	program := compiledDeployment()
 	if err := program.Err(); err != nil {
 		return nil, fmt.Errorf("compile embedded CUE rule: %w", err)
 	}

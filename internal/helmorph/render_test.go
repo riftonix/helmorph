@@ -1,12 +1,14 @@
-package convert
+package helmorph
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	"helm.sh/helm/v3/pkg/chart"
+	"github.com/riftonix/helmorph/internal/ocichart"
+	chart "helm.sh/helm/v4/pkg/chart/v2"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
@@ -31,7 +33,7 @@ func readTestData(t *testing.T, name string) []byte {
 
 func loadTestChart(t *testing.T) *chart.Chart {
 	t.Helper()
-	loaded, err := LoadChart("")
+	loaded, err := ocichart.DefaultLoader().Load(context.Background(), ocichart.Source{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,6 +50,8 @@ func readBaseline(t *testing.T) *unstructured.Unstructured {
 }
 
 func TestRenderBaseline(t *testing.T) {
+	t.Parallel()
+
 	renderedYAML, err := Render(loadTestChart(t), readTestData(t, "baseline-values.yaml"), testReleaseName, testNamespace)
 	if err != nil {
 		t.Fatal(err)
@@ -78,6 +82,8 @@ func TestRenderBaseline(t *testing.T) {
 }
 
 func TestRenderValidatesSchema(t *testing.T) {
+	t.Parallel()
+
 	_, err := Render(loadTestChart(t), []byte("deployments: []\n"), testReleaseName, testNamespace)
 	if err == nil {
 		t.Fatal("expected schema validation to reject deployments list")

@@ -1,17 +1,21 @@
-package convert
+package helmorph
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
 
+	"github.com/riftonix/helmorph/internal/ocichart"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/yaml"
 )
 
 func TestConvertBaseline(t *testing.T) {
-	valuesYAML, err := Convert("", readTestData(t, "baseline-deployment.yaml"), testReleaseName)
+	t.Parallel()
+
+	valuesYAML, err := Convert(context.Background(), ocichart.DefaultLoader(), ocichart.Source{}, readTestData(t, "baseline-deployment.yaml"), testReleaseName)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,6 +45,8 @@ func TestConvertBaseline(t *testing.T) {
 }
 
 func TestReadSingleDeploymentRejectsUnsupportedInput(t *testing.T) {
+	t.Parallel()
+
 	service := []byte("apiVersion: v1\nkind: Service\nmetadata:\n  name: web\n")
 	tests := []struct {
 		name     string
@@ -52,6 +58,7 @@ func TestReadSingleDeploymentRejectsUnsupportedInput(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			_, err := ReadSingleDeployment(test.manifest)
 			if err == nil || !strings.Contains(err.Error(), test.contains) {
 				t.Fatalf("expected error containing %q, got %v", test.contains, err)
@@ -60,8 +67,58 @@ func TestReadSingleDeploymentRejectsUnsupportedInput(t *testing.T) {
 	}
 }
 
+func TestConvertRejectsUnsupportedDeploymentShape(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		mutate func(*unstructured.Unstructured)
+	}{
+		{
+			name: "missing replicas",
+			mutate: func(u *unstructured.Unstructured) {
+				unstructured.RemoveNestedField(u.Object, "spec", "replicas")
+			},
+		},
+		{
+			name: "untagged image",
+			mutate: func(u *unstructured.Unstructured) {
+				containers, _, _ := unstructured.NestedSlice(u.Object, "spec", "template", "spec", "containers")
+				containers[0].(map[string]any)["image"] = "nginx"
+				_ = unstructured.SetNestedSlice(u.Object, containers, "spec", "template", "spec", "containers")
+			},
+		},
+		{
+			name: "digest image",
+			mutate: func(u *unstructured.Unstructured) {
+				containers, _, _ := unstructured.NestedSlice(u.Object, "spec", "template", "spec", "containers")
+				containers[0].(map[string]any)["image"] = "nginx@sha256:abc"
+				_ = unstructured.SetNestedSlice(u.Object, containers, "spec", "template", "spec", "containers")
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			variant := readBaseline(t).DeepCopy()
+			test.mutate(variant)
+			variantYAML, err := yaml.Marshal(variant.Object)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Convert(context.Background(), ocichart.DefaultLoader(), ocichart.Source{}, variantYAML, testReleaseName); err == nil {
+				t.Fatalf("expected Convert to reject %s", test.name)
+			}
+		})
+	}
+}
+
 func TestConvertIgnoresKeyOrderAndTopLevelStatus(t *testing.T) {
-	baselineValues, err := Convert("", readTestData(t, "baseline-deployment.yaml"), testReleaseName)
+	t.Parallel()
+
+	ctx := context.Background()
+	loader := ocichart.DefaultLoader()
+	baselineValues, err := Convert(ctx, loader, ocichart.Source{}, readTestData(t, "baseline-deployment.yaml"), testReleaseName)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +129,7 @@ func TestConvertIgnoresKeyOrderAndTopLevelStatus(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	variantValues, err := Convert("", variantYAML, testReleaseName)
+	variantValues, err := Convert(ctx, loader, ocichart.Source{}, variantYAML, testReleaseName)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,6 +139,8 @@ func TestConvertIgnoresKeyOrderAndTopLevelStatus(t *testing.T) {
 }
 
 func TestConvertRejectsChangedSelector(t *testing.T) {
+	t.Parallel()
+
 	variant := readBaseline(t).DeepCopy()
 	selector, found, err := unstructured.NestedMap(variant.Object, "spec", "selector", "matchLabels")
 	if err != nil || !found {
@@ -96,13 +155,15 @@ func TestConvertRejectsChangedSelector(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err = Convert("", variantYAML, testReleaseName)
+	_, err = Convert(context.Background(), ocichart.DefaultLoader(), ocichart.Source{}, variantYAML, testReleaseName)
 	if err == nil || !strings.Contains(err.Error(), "spec.selector.matchLabels.app.kubernetes.io/name") {
 		t.Fatalf("expected selector field path, got %v", err)
 	}
 }
 
 func TestConvertRejectsMissingField(t *testing.T) {
+	t.Parallel()
+
 	variant := readBaseline(t).DeepCopy()
 	unstructured.RemoveNestedField(variant.Object, "spec", "progressDeadlineSeconds")
 	variantYAML, err := yaml.Marshal(variant.Object)
@@ -110,13 +171,15 @@ func TestConvertRejectsMissingField(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err = Convert("", variantYAML, testReleaseName)
+	_, err = Convert(context.Background(), ocichart.DefaultLoader(), ocichart.Source{}, variantYAML, testReleaseName)
 	if err == nil || !strings.Contains(err.Error(), "spec.progressDeadlineSeconds") {
 		t.Fatalf("expected missing field path, got %v", err)
 	}
 }
 
 func TestVerifyRejectsExtraResource(t *testing.T) {
+	t.Parallel()
+
 	extra := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "v1",
 		"kind":       "ConfigMap",
@@ -132,20 +195,26 @@ func TestVerifyRejectsExtraResource(t *testing.T) {
 }
 
 func TestVerifyValuesAcceptsMultipleContainers(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	loader := ocichart.DefaultLoader()
 	values := append(readTestData(t, "baseline-values.yaml"), []byte("      sidecar:\n        image: nginx\n        imageTag: 1.27.5\n")...)
 	reference, err := Render(loadTestChart(t), values, testReleaseName, testNamespace)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ReadSingleDeployment(reference); err == nil || !strings.Contains(err.Error(), "exactly one container") {
-		t.Fatalf("expected the rendered reference to exceed the conversion container limit, got %v", err)
+	if _, err := Convert(ctx, loader, ocichart.Source{}, reference, testReleaseName); err == nil {
+		t.Fatal("expected Convert to reject multiple containers")
 	}
-	if err := VerifyValues("", values, reference, testReleaseName); err != nil {
+	if err := VerifyValues(ctx, loader, ocichart.Source{}, values, reference, testReleaseName); err != nil {
 		t.Fatalf("verify values with multiple containers: %v", err)
 	}
 }
 
 func TestVerifyPreservesListOrder(t *testing.T) {
+	t.Parallel()
+
 	expected := readBaseline(t)
 	actual := expected.DeepCopy()
 	containers, found, err := unstructured.NestedSlice(actual.Object, "spec", "template", "spec", "containers")

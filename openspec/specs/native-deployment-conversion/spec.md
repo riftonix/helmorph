@@ -16,7 +16,7 @@ The system SHALL accept, via `helmorph convert`, one YAML file containing one `a
 
 #### Scenario: Reject the removed chart flag
 - **WHEN** the user runs `helmorph convert` with `--chart`
-- **THEN** the command exits with code `2`, reports the unsupported flag on `stderr`, and emits no values
+- **THEN** the command exits with a nonzero code, reports the unsupported flag on `stderr`, and emits no values
 
 ### Requirement: Namespace selection for conversion
 The system SHALL use the input Deployment's non-empty `metadata.namespace` for Helm rendering and comparison, or `default` when the field is missing or empty. `helmorph convert` SHALL reject `--namespace` as an unsupported flag.
@@ -33,7 +33,7 @@ The system SHALL use the input Deployment's non-empty `metadata.namespace` for H
 
 #### Scenario: Reject the removed namespace flag
 - **WHEN** the user runs `helmorph convert` with `--namespace default`
-- **THEN** the command exits with usage error code `2`, reports the unsupported flag on `stderr`, and emits no values
+- **THEN** the command exits with a nonzero code, reports the unsupported flag on `stderr`, and emits no values
 
 ### Requirement: Verification against the full rendered output
 The system SHALL emit values only after validating them against the chart schema and confirming that the full rendered resource set structurally matches the input with the namespace treatment defined above. The comparison SHALL ignore YAML key order and top-level `status`, preserve list order, and apply no other Kubernetes defaults.

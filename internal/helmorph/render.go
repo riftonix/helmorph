@@ -1,15 +1,18 @@
-package convert
+package helmorph
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
-	"sort"
+	"maps"
+	"slices"
 	"strings"
 
-	"helm.sh/helm/v3/pkg/chart"
-	"helm.sh/helm/v3/pkg/chartutil"
-	"helm.sh/helm/v3/pkg/engine"
+	"helm.sh/helm/v4/pkg/chart/common"
+	"helm.sh/helm/v4/pkg/chart/common/util"
+	chart "helm.sh/helm/v4/pkg/chart/v2"
+	"helm.sh/helm/v4/pkg/engine"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	k8syaml "k8s.io/apimachinery/pkg/util/yaml"
 	"sigs.k8s.io/yaml"
@@ -17,53 +20,47 @@ import (
 
 const fixedKubeVersion = "v1.31.0"
 
-// Render validates values and renders the chart with fixed Kubernetes capabilities.
+// Render validates valuesYAML and renders the chart with fixed Kubernetes capabilities.
 func Render(loaded *chart.Chart, valuesYAML []byte, releaseName, namespace string) ([]byte, error) {
 	values := map[string]any{}
 	if err := yaml.Unmarshal(valuesYAML, &values); err != nil {
 		return nil, fmt.Errorf("parse values: %w", err)
 	}
+	return renderMap(loaded, values, releaseName, namespace)
+}
 
-	options := chartutil.ReleaseOptions{
+func renderMap(loaded *chart.Chart, values map[string]any, releaseName, namespace string) ([]byte, error) {
+	options := common.ReleaseOptions{
 		Name:      releaseName,
 		Namespace: namespace,
 		IsInstall: true,
 	}
-	renderValues, err := chartutil.ToRenderValues(loaded, values, options, fixedCapabilities())
+	renderValues, err := util.ToRenderValues(loaded, values, options, fixedCapabilities())
 	if err != nil {
 		return nil, fmt.Errorf("validate values and prepare render: %w", err)
 	}
-
 	rendered, err := engine.Render(loaded, renderValues)
 	if err != nil {
 		return nil, fmt.Errorf("render chart: %w", err)
 	}
 
-	paths := make([]string, 0, len(rendered))
-	for path := range rendered {
-		paths = append(paths, path)
-	}
-	sort.Strings(paths)
-
 	var output bytes.Buffer
-	for _, path := range paths {
+	for _, path := range slices.Sorted(maps.Keys(rendered)) {
 		if strings.HasSuffix(path, "/templates/NOTES.txt") || strings.HasSuffix(path, "/templates/_compat.tpl") {
 			continue
 		}
-		content := strings.TrimSpace(rendered[path])
-		if content == "" {
-			continue
+		if content := strings.TrimSpace(rendered[path]); content != "" {
+			output.WriteString("---\n")
+			output.WriteString(content)
+			output.WriteByte('\n')
 		}
-		output.WriteString("---\n")
-		output.WriteString(content)
-		output.WriteByte('\n')
 	}
 	return output.Bytes(), nil
 }
 
-func fixedCapabilities() *chartutil.Capabilities {
-	capabilities := chartutil.DefaultCapabilities.Copy()
-	capabilities.KubeVersion = chartutil.KubeVersion{
+func fixedCapabilities() *common.Capabilities {
+	capabilities := common.DefaultCapabilities.Copy()
+	capabilities.KubeVersion = common.KubeVersion{
 		Version: fixedKubeVersion,
 		Major:   "1",
 		Minor:   "31",
@@ -78,16 +75,15 @@ func DecodeResources(data []byte) ([]*unstructured.Unstructured, error) {
 	for document := 1; ; document++ {
 		resource := &unstructured.Unstructured{}
 		err := decoder.Decode(resource)
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
 			return nil, fmt.Errorf("decode YAML document %d: %w", document, err)
 		}
-		if len(resource.Object) == 0 {
-			continue
+		if len(resource.Object) > 0 {
+			resources = append(resources, resource)
 		}
-		resources = append(resources, resource)
 	}
 	return resources, nil
 }
