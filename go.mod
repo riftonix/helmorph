@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	cuelang.org/go v0.18.0
 	github.com/opencontainers/image-spec v1.1.1
-	helm.sh/helm/v3 v3.22.1
+	helm.sh/helm/v4 v4.3.2
 	helm.sh/helm/v4 v4.3.2
 	k8s.io/apimachinery v0.37.3
 	oras.land/oras-go/v2 v2.7.0
