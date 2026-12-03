@@ -11,7 +11,7 @@ import (
 )
 
 func TestConvertBaseline(t *testing.T) {
-	valuesYAML, err := Convert(testChartArchive(t), readTestData(t, "baseline-deployment.yaml"), testReleaseName)
+	valuesYAML, err := Convert("", readTestData(t, "baseline-deployment.yaml"), testReleaseName)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +61,7 @@ func TestReadSingleDeploymentRejectsUnsupportedInput(t *testing.T) {
 }
 
 func TestConvertIgnoresKeyOrderAndTopLevelStatus(t *testing.T) {
-	baselineValues, err := Convert(testChartArchive(t), readTestData(t, "baseline-deployment.yaml"), testReleaseName)
+	baselineValues, err := Convert("", readTestData(t, "baseline-deployment.yaml"), testReleaseName)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +72,7 @@ func TestConvertIgnoresKeyOrderAndTopLevelStatus(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	variantValues, err := Convert(testChartArchive(t), variantYAML, testReleaseName)
+	variantValues, err := Convert("", variantYAML, testReleaseName)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +96,7 @@ func TestConvertRejectsChangedSelector(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err = Convert(testChartArchive(t), variantYAML, testReleaseName)
+	_, err = Convert("", variantYAML, testReleaseName)
 	if err == nil || !strings.Contains(err.Error(), "spec.selector.matchLabels.app.kubernetes.io/name") {
 		t.Fatalf("expected selector field path, got %v", err)
 	}
@@ -110,7 +110,7 @@ func TestConvertRejectsMissingField(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err = Convert(testChartArchive(t), variantYAML, testReleaseName)
+	_, err = Convert("", variantYAML, testReleaseName)
 	if err == nil || !strings.Contains(err.Error(), "spec.progressDeadlineSeconds") {
 		t.Fatalf("expected missing field path, got %v", err)
 	}
@@ -132,7 +132,6 @@ func TestVerifyRejectsExtraResource(t *testing.T) {
 }
 
 func TestVerifyValuesAcceptsMultipleContainers(t *testing.T) {
-	chartPath := testChartArchive(t)
 	values := append(readTestData(t, "baseline-values.yaml"), []byte("      sidecar:\n        image: nginx\n        imageTag: 1.27.5\n")...)
 	reference, err := Render(loadTestChart(t), values, testReleaseName, testNamespace)
 	if err != nil {
@@ -141,7 +140,7 @@ func TestVerifyValuesAcceptsMultipleContainers(t *testing.T) {
 	if _, err := ReadSingleDeployment(reference); err == nil || !strings.Contains(err.Error(), "exactly one container") {
 		t.Fatalf("expected the rendered reference to exceed the conversion container limit, got %v", err)
 	}
-	if err := VerifyValues(chartPath, values, reference, testReleaseName); err != nil {
+	if err := VerifyValues("", values, reference, testReleaseName); err != nil {
 		t.Fatalf("verify values with multiple containers: %v", err)
 	}
 }

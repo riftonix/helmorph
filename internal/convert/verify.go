@@ -11,8 +11,8 @@ import (
 )
 
 // VerifyValues renders supplied values and compares the full result with the reference Deployment.
-func VerifyValues(chartPath string, valuesYAML, referenceYAML []byte, releaseName string) error {
-	loaded, err := LoadChart(chartPath)
+func VerifyValues(chartSource string, valuesYAML, referenceYAML []byte, releaseName string) error {
+	loaded, err := LoadChart(chartSource)
 	if err != nil {
 		return err
 	}

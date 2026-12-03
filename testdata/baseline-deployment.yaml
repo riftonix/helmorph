@@ -6,7 +6,7 @@ metadata:
   labels:
     app.kubernetes.io/name: prototype
     app.kubernetes.io/instance: prototype
-    helm.sh/chart: nxs-universal-chart-3.2.0
+    helm.sh/chart: nxs-universal-chart-3.2.5
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/version: v1
   annotations:
