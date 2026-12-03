@@ -29,20 +29,9 @@ func readTestData(t *testing.T, name string) []byte {
 	return data
 }
 
-func testChartArchive(t *testing.T) string {
-	t.Helper()
-	path := testDataPath(t, "nxs-universal-chart-3.2.0.tgz")
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		t.Skip("NXS archive is not present; run the helm pull command from testdata/README.md")
-	} else if err != nil {
-		t.Fatal(err)
-	}
-	return path
-}
-
 func loadTestChart(t *testing.T) *chart.Chart {
 	t.Helper()
-	loaded, err := LoadChart(testChartArchive(t))
+	loaded, err := LoadChart("")
 	if err != nil {
 		t.Fatal(err)
 	}

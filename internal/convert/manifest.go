@@ -106,8 +106,8 @@ func resourceIdentity(resource *unstructured.Unstructured) string {
 }
 
 // Convert generates values and returns them only after render verification.
-func Convert(chartPath string, manifest []byte, releaseName string) ([]byte, error) {
-	loaded, err := LoadChart(chartPath)
+func Convert(chartSource string, manifest []byte, releaseName string) ([]byte, error) {
+	loaded, err := LoadChart(chartSource)
 	if err != nil {
 		return nil, err
 	}
