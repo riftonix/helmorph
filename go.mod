@@ -8,7 +8,7 @@ require (
 	github.com/google/go-cmp v0.7.1-0.20261113204449-d48f6b5daa4a
 	github.com/google/renameio/v2 v2.0.2
 	github.com/opencontainers/image-spec v1.1.1
-	helm.sh/helm/v4 v4.3.2
+	helm.sh/helm/v4 v4.3.3
 	k8s.io/apimachinery v0.37.3
 	oras.land/oras-go/v2 v2.7.0
 	sigs.k8s.io/yaml v1.6.0
