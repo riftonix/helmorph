@@ -62,7 +62,8 @@ func TestVerifyArguments(t *testing.T) {
 			t.Parallel()
 			args := append(append([]string{}, base[:index]...), base[index+2:]...)
 			var stdout, stderr bytes.Buffer
-			if code := run(context.Background(), args, &stdout, &stderr); code == 0 || stdout.Len() != 0 || !strings.Contains(stderr.String(), name) {
+			flagName := strings.TrimPrefix(name, "--")
+			if code := run(context.Background(), args, &stdout, &stderr); code == 0 || stdout.Len() != 0 || !strings.Contains(stderr.String(), flagName) {
 				t.Fatalf("expected nonzero error for missing %s: exit %d, stdout %q, stderr %q", name, code, stdout.String(), stderr.String())
 			}
 		})
@@ -85,7 +86,7 @@ func TestCommandsRejectRemovedFlags(t *testing.T) {
 				t.Parallel()
 				var stdout, stderr bytes.Buffer
 				code := run(context.Background(), []string{command, flag, "value"}, &stdout, &stderr)
-				if code == 0 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "unknown flag "+flag) {
+				if code == 0 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "unknown flag: "+flag) {
 					t.Fatalf("expected unknown flag rejection for %s: exit %d, stdout %q, stderr %q", flag, code, stdout.String(), stderr.String())
 				}
 			})
