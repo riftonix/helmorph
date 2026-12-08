@@ -8,39 +8,39 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/alecthomas/kong"
 	"github.com/riftonix/helmorph/internal/helmorph"
 	"github.com/riftonix/helmorph/internal/ocichart"
+	"github.com/spf13/cobra"
 )
 
-type cliOptions struct {
-	Convert convertCmd `cmd:"" help:"Convert one apps/v1 Deployment with explicit spec.replicas and one tagged container image to verified native YAML values on stdout. The pinned chart is fetched anonymously on first use and cached."`
-	Verify  verifyCmd  `cmd:"" help:"Check whether Helm values reproduce a reference apps/v1 Deployment. Diagnostics are written to stderr; stdout stays empty."`
-}
-
 type chartFlags struct {
-	ChartSource ocichart.Source `name:"chart-source" placeholder:"SOURCE" help:"OCI chart source, optionally tagged :3.2.5 (default: official NXS registry)."`
-	ReleaseName string          `name:"release-name" required:"" help:"Helm release name used for rendering and verification."`
+	chartSource ocichart.Source
+	releaseName string
 }
 
-type convertCmd struct {
-	chartFlags
-	Manifest string `arg:"" name:"manifest.yaml" help:"Path to one YAML file containing an apps/v1 Deployment."`
+type chartSourceValue struct {
+	target *ocichart.Source
+	set    bool
 }
 
-type verifyCmd struct {
-	chartFlags
-	Values    string `required:"" help:"Path to one YAML file containing Helm values."`
-	Reference string `required:"" help:"Path to one YAML file containing the reference apps/v1 Deployment."`
+func (v *chartSourceValue) String() string {
+	if !v.set || v.target == nil {
+		return ""
+	}
+	return v.target.String()
 }
 
-type runEnv struct {
-	ctx    context.Context
-	stdout io.Writer
-	loader *ocichart.Loader
+func (v *chartSourceValue) Set(raw string) error {
+	if err := v.target.UnmarshalText([]byte(raw)); err != nil {
+		return err
+	}
+	v.set = true
+	return nil
 }
 
-type exitSentinel int
+func (v *chartSourceValue) Type() string {
+	return "SOURCE"
+}
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -49,68 +49,88 @@ func main() {
 	os.Exit(code)
 }
 
-func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exit int) {
-	defer func() {
-		if r := recover(); r != nil {
-			if code, ok := r.(exitSentinel); ok {
-				exit = int(code)
-				return
-			}
-			panic(r)
-		}
-	}()
-
-	var cli cliOptions
-	parser, err := kong.New(
-		&cli,
-		kong.Name("helmorph"),
-		kong.Description("Convert Kubernetes manifests to verified NXS Helm values without Kubernetes access or external helm/cue binaries."),
-		kong.Writers(stdout, stderr),
-		kong.Exit(func(code int) { panic(exitSentinel(code)) }),
-	)
-	if err != nil {
-		fmt.Fprintf(stderr, "helmorph: %v\n", err)
-		return 1
-	}
-
-	kctx, err := parser.Parse(args)
-	if err != nil {
-		fmt.Fprintf(stderr, "helmorph: %v\n", err)
-		return 1
-	}
-	if err := kctx.Run(&runEnv{ctx: ctx, stdout: stdout, loader: ocichart.DefaultLoader()}); err != nil {
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	cmd := newRootCmd(ocichart.DefaultLoader())
+	cmd.SetOut(stdout)
+	cmd.SetErr(stderr)
+	cmd.SetArgs(args)
+	if err := cmd.ExecuteContext(ctx); err != nil {
 		fmt.Fprintf(stderr, "helmorph: %v\n", err)
 		return 1
 	}
 	return 0
 }
 
-func (c *convertCmd) Run(env *runEnv) error {
-	manifest, err := os.ReadFile(c.Manifest)
-	if err != nil {
-		return fmt.Errorf("read input %q: %w", c.Manifest, err)
+func newRootCmd(loader *ocichart.Loader) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:           "helmorph",
+		Short:         "Convert Kubernetes manifests to verified NXS Helm values without Kubernetes access or external helm/cue binaries.",
+		SilenceUsage:  true,
+		SilenceErrors: true,
 	}
-	values, err := helmorph.Convert(env.ctx, env.loader, c.ChartSource, manifest, c.ReleaseName)
-	if err != nil {
-		return fmt.Errorf("convert: %w", err)
-	}
-	if _, err := env.stdout.Write(values); err != nil {
-		return fmt.Errorf("write values: %w", err)
-	}
-	return nil
+	cmd.CompletionOptions.DisableDefaultCmd = true
+	cmd.AddCommand(newConvertCmd(loader), newVerifyCmd(loader))
+	return cmd
 }
 
-func (c *verifyCmd) Run(env *runEnv) error {
-	values, err := os.ReadFile(c.Values)
-	if err != nil {
-		return fmt.Errorf("read values %q: %w", c.Values, err)
+func addChartFlags(cmd *cobra.Command, opts *chartFlags) {
+	cmd.Flags().Var(&chartSourceValue{target: &opts.chartSource}, "chart-source", "OCI chart source, optionally tagged :3.2.5 (default: official NXS registry).")
+	cmd.Flags().StringVar(&opts.releaseName, "release-name", "", "Helm release name used for rendering and verification.")
+	_ = cmd.MarkFlagRequired("release-name")
+}
+
+func newConvertCmd(loader *ocichart.Loader) *cobra.Command {
+	var opts chartFlags
+	cmd := &cobra.Command{
+		Use:   "convert [flags] <manifest.yaml>",
+		Short: "Convert one apps/v1 Deployment with explicit spec.replicas and one tagged container image to verified native YAML values on stdout. The pinned chart is fetched anonymously on first use and cached.",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			manifestPath := args[0]
+			manifest, err := os.ReadFile(manifestPath)
+			if err != nil {
+				return fmt.Errorf("read input %q: %w", manifestPath, err)
+			}
+			values, err := helmorph.Convert(cmd.Context(), loader, opts.chartSource, manifest, opts.releaseName)
+			if err != nil {
+				return fmt.Errorf("convert: %w", err)
+			}
+			if _, err := cmd.OutOrStdout().Write(values); err != nil {
+				return fmt.Errorf("write values: %w", err)
+			}
+			return nil
+		},
 	}
-	reference, err := os.ReadFile(c.Reference)
-	if err != nil {
-		return fmt.Errorf("read reference %q: %w", c.Reference, err)
+	addChartFlags(cmd, &opts)
+	return cmd
+}
+
+func newVerifyCmd(loader *ocichart.Loader) *cobra.Command {
+	var opts chartFlags
+	var valuesPath, referencePath string
+	cmd := &cobra.Command{
+		Use:   "verify",
+		Short: "Check whether Helm values reproduce a reference apps/v1 Deployment. Diagnostics are written to stderr; stdout stays empty.",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			values, err := os.ReadFile(valuesPath)
+			if err != nil {
+				return fmt.Errorf("read values %q: %w", valuesPath, err)
+			}
+			reference, err := os.ReadFile(referencePath)
+			if err != nil {
+				return fmt.Errorf("read reference %q: %w", referencePath, err)
+			}
+			if err := helmorph.VerifyValues(cmd.Context(), loader, opts.chartSource, values, reference, opts.releaseName); err != nil {
+				return fmt.Errorf("verify: %w", err)
+			}
+			return nil
+		},
 	}
-	if err := helmorph.VerifyValues(env.ctx, env.loader, c.ChartSource, values, reference, c.ReleaseName); err != nil {
-		return fmt.Errorf("verify: %w", err)
-	}
-	return nil
+	addChartFlags(cmd, &opts)
+	cmd.Flags().StringVar(&valuesPath, "values", "", "Path to one YAML file containing Helm values.")
+	cmd.Flags().StringVar(&referencePath, "reference", "", "Path to one YAML file containing the reference apps/v1 Deployment.")
+	_ = cmd.MarkFlagRequired("values")
+	_ = cmd.MarkFlagRequired("reference")
+	return cmd
 }
