@@ -25,7 +25,7 @@ func TestConvertHelp(t *testing.T) {
 		t.Fatalf("help exited with %d: %s", code, stderr.String())
 	}
 	help := stdout.String()
-	for _, expected := range []string{"--chart-source", "--release-name", "manifest.yaml", "stdout", "cached"} {
+	for _, expected := range []string{"--chart-source", "--release-name", "--base-values", "manifest.yaml", "stdout", "cached"} {
 		if !strings.Contains(help, expected) {
 			t.Errorf("help does not document %q:\n%s", expected, help)
 		}
@@ -48,8 +48,8 @@ func TestVerifyArguments(t *testing.T) {
 	if strings.Contains(help, "--namespace") {
 		t.Errorf("help still documents --namespace:\n%s", help)
 	}
-	if !strings.Contains(help, "--chart-source") || strings.Contains(help, "--chart ") {
-		t.Errorf("verify help does not describe the chart source correctly:\n%s", help)
+	if !strings.Contains(help, "--chart-source") || !strings.Contains(help, "--base-values") || strings.Contains(help, "--chart ") {
+		t.Errorf("verify help does not describe the chart flags correctly:\n%s", help)
 	}
 
 	base := []string{"verify", "--release-name", "prototype", "--values", "values.yaml", "--reference", "deployment.yaml"}
@@ -202,6 +202,238 @@ extraDeploy:
 			}
 		})
 	}
+}
+
+func TestVerifyCommandWithBaseValues(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	writeFile := func(name, content string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	base1 := writeFile("base1.yaml", "defaultImage: nginx\ndefaultImageTag: \"1.26.0\"\n")
+	base2 := writeFile("base2.yaml", "defaultImageTag: \"1.27.5\"\n")
+	baseWithService := writeFile("base-svc.yaml", `defaultImage: nginx
+defaultImageTag: "1.27.5"
+services:
+  api:
+    ports:
+      - port: 80
+        targetPort: 8080
+`)
+	overlay := writeFile("overlay.yaml", "deployments:\n  web:\n    replicas: 3\n    containers:\n      app: {}\n")
+	overlayDisableSvc := writeFile("overlay-disable.yaml", `services:
+  api:
+    disabled: true
+deployments:
+  web:
+    replicas: 3
+    containers:
+      app: {}
+`)
+	malformed := writeFile("malformed.yaml", "a: [unclosed\n")
+	referencePath := testDataPath(t, "baseline-deployment.yaml")
+
+	tests := []struct {
+		name       string
+		args       []string
+		wantFail   bool
+		diagnostic string
+	}{
+		{
+			name: "multiple base values in order",
+			args: []string{
+				"verify", "--release-name", "prototype",
+				"--base-values", base1, "--base-values", base2,
+				"--values", overlay, "--reference", referencePath,
+			},
+		},
+		{
+			name: "reversed base values order fails with image diff",
+			args: []string{
+				"verify", "--release-name", "prototype",
+				"--base-values", base2, "--base-values", base1,
+				"--values", overlay, "--reference", referencePath,
+			},
+			wantFail:   true,
+			diagnostic: "spec.template.spec.containers[0].image",
+		},
+		{
+			name: "extra resource from base fails when not disabled",
+			args: []string{
+				"verify", "--release-name", "prototype",
+				"--base-values", baseWithService,
+				"--values", overlay, "--reference", referencePath,
+			},
+			wantFail:   true,
+			diagnostic: "unexpected resource",
+		},
+		{
+			name: "extra resource disabled in overlay passes",
+			args: []string{
+				"verify", "--release-name", "prototype",
+				"--base-values", baseWithService,
+				"--values", overlayDisableSvc, "--reference", referencePath,
+			},
+		},
+		{
+			name: "missing base values file fails",
+			args: []string{
+				"verify", "--release-name", "prototype",
+				"--base-values", filepath.Join(dir, "missing.yaml"),
+				"--values", overlay, "--reference", referencePath,
+			},
+			wantFail:   true,
+			diagnostic: "read base values",
+		},
+		{
+			name: "malformed base values file fails",
+			args: []string{
+				"verify", "--release-name", "prototype",
+				"--base-values", malformed,
+				"--values", overlay, "--reference", referencePath,
+			},
+			wantFail:   true,
+			diagnostic: "parse base values #1",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			var stdout, stderr bytes.Buffer
+			code := run(context.Background(), test.args, &stdout, &stderr)
+			if (code != 0) != test.wantFail || stdout.Len() != 0 {
+				t.Fatalf("unexpected result (wantFail=%v): exit %d, stdout %q, stderr %q", test.wantFail, code, stdout.String(), stderr.String())
+			}
+			if test.diagnostic != "" && !strings.Contains(stderr.String(), test.diagnostic) {
+				t.Fatalf("expected stderr to contain %q, got %q", test.diagnostic, stderr.String())
+			}
+		})
+	}
+}
+
+func TestConvertCommandWithBaseValues(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	writeFile := func(name, content string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	base1 := writeFile("base1.yaml", "defaultImage: nginx\ndefaultImageTag: \"1.26.0\"\n")
+	base2 := writeFile("base2.yaml", "defaultImageTag: \"1.27.5\"\n")
+	baseWithService := writeFile("base-svc.yaml", `defaultImage: nginx
+defaultImageTag: "1.27.5"
+services:
+  api:
+    ports:
+      - port: 80
+        targetPort: 8080
+`)
+	referencePath := testDataPath(t, "baseline-deployment.yaml")
+
+	t.Run("convert with multiple base values prunes covered fields and verifies", func(t *testing.T) {
+		t.Parallel()
+		var stdout, stderr bytes.Buffer
+		code := run(context.Background(), []string{
+			"convert", "--release-name", "prototype",
+			"--base-values", base1, "--base-values", base2,
+			referencePath,
+		}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("convert failed: exit %d, stderr %q", code, stderr.String())
+		}
+		out := stdout.String()
+		if strings.Contains(out, "image:") || strings.Contains(out, "imageTag:") || strings.Contains(out, "releasePrefix:") {
+			t.Fatalf("expected covered fields to be pruned:\n%s", out)
+		}
+		overlayPath := writeFile("converted-ordered.yaml", out)
+		var vOut, vErr bytes.Buffer
+		vCode := run(context.Background(), []string{
+			"verify", "--release-name", "prototype",
+			"--base-values", base1, "--base-values", base2,
+			"--values", overlayPath, "--reference", referencePath,
+		}, &vOut, &vErr)
+		if vCode != 0 || vOut.Len() != 0 {
+			t.Fatalf("verify of converted overlay failed: exit %d, stdout %q, stderr %q", vCode, vOut.String(), vErr.String())
+		}
+	})
+
+	t.Run("convert with reversed base values retains overridden imageTag", func(t *testing.T) {
+		t.Parallel()
+		var stdout, stderr bytes.Buffer
+		code := run(context.Background(), []string{
+			"convert", "--release-name", "prototype",
+			"--base-values", base2, "--base-values", base1,
+			referencePath,
+		}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("convert failed: exit %d, stderr %q", code, stderr.String())
+		}
+		out := stdout.String()
+		if !strings.Contains(out, "imageTag: 1.27.5") && !strings.Contains(out, `imageTag: "1.27.5"`) {
+			t.Fatalf("expected imageTag to remain in overlay:\n%s", out)
+		}
+	})
+
+	t.Run("convert disables extraneous base service", func(t *testing.T) {
+		t.Parallel()
+		var stdout, stderr bytes.Buffer
+		code := run(context.Background(), []string{
+			"convert", "--release-name", "prototype",
+			"--base-values", baseWithService,
+			referencePath,
+		}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("convert failed: exit %d, stderr %q", code, stderr.String())
+		}
+		out := stdout.String()
+		if !strings.Contains(out, "disabled: true") {
+			t.Fatalf("expected disabled: true for extra service:\n%s", out)
+		}
+	})
+
+	t.Run("convert rejects missing base values file", func(t *testing.T) {
+		t.Parallel()
+		var stdout, stderr bytes.Buffer
+		code := run(context.Background(), []string{
+			"convert", "--release-name", "prototype",
+			"--base-values", filepath.Join(dir, "missing.yaml"),
+			referencePath,
+		}, &stdout, &stderr)
+		if code == 0 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "read base values") {
+			t.Fatalf("expected missing base values error: exit %d, stdout %q, stderr %q", code, stdout.String(), stderr.String())
+		}
+	})
+
+	t.Run("convert rejects unprefixed deployment without base releasePrefix", func(t *testing.T) {
+		t.Parallel()
+		unprefixed := readBaseline(t).DeepCopy()
+		unprefixed.SetName("web")
+		data, err := yaml.Marshal(unprefixed.Object)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := writeFile("unprefixed.yaml", string(data))
+		var stdout, stderr bytes.Buffer
+		code := run(context.Background(), []string{
+			"convert", "--release-name", "prototype",
+			path,
+		}, &stdout, &stderr)
+		if code == 0 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "effective NXS naming prefix") {
+			t.Fatalf("expected naming prefix error: exit %d, stdout %q, stderr %q", code, stdout.String(), stderr.String())
+		}
+	})
 }
 
 func TestUnsupportedChartVersion(t *testing.T) {

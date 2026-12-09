@@ -1,4 +1,3 @@
-releasePrefix: "-"
 deployments:
   web:
     replicas: 3

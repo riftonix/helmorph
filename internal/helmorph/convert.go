@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/riftonix/helmorph/internal/mapping"
 	"github.com/riftonix/helmorph/internal/ocichart"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/yaml"
@@ -42,24 +43,43 @@ func resourceIdentity(resource *unstructured.Unstructured) string {
 	)
 }
 
-// Convert generates native Helm values and returns them only after render verification.
-func Convert(ctx context.Context, loader *ocichart.Loader, source ocichart.Source, manifest []byte, releaseName string) ([]byte, error) {
-	loaded, err := loader.Load(ctx, source)
+// ConvertOptions configures native Deployment conversion.
+type ConvertOptions struct {
+	Source      ocichart.Source
+	Manifest    []byte
+	ReleaseName string
+	BaseValues  [][]byte
+}
+
+// Convert generates native Helm overlay values and returns them only after render verification.
+func Convert(ctx context.Context, loader *ocichart.Loader, opts ConvertOptions) ([]byte, error) {
+	loaded, err := loader.Load(ctx, opts.Source)
 	if err != nil {
 		return nil, err
 	}
-	input, err := ReadSingleDeployment(manifest)
+	input, err := ReadSingleDeployment(opts.Manifest)
 	if err != nil {
 		return nil, err
 	}
-	values, err := nativeValues(input)
+	baseLayers, err := parseBaseValues(opts.BaseValues)
+	if err != nil {
+		return nil, err
+	}
+	mergedBase := mergeValueMaps(baseLayers...)
+	overlay, err := mapping.MapDeployment(input, opts.ReleaseName, mergedBase)
 	if err != nil {
 		return nil, fmt.Errorf("convert Deployment: %w", err)
 	}
-	if err := renderAndVerify(loaded, values, input, releaseName); err != nil {
+	if err := renderAndVerify(loaded, mergeValueMaps(mergedBase, overlay), input, opts.ReleaseName); err != nil {
 		return nil, err
 	}
-	output, err := yaml.Marshal(values)
+	if len(opts.BaseValues) > 0 {
+		overlay = pruneOverlay(loaded, mergedBase, overlay, input, opts.ReleaseName)
+		if err := renderAndVerify(loaded, mergeValueMaps(mergedBase, overlay), input, opts.ReleaseName); err != nil {
+			return nil, err
+		}
+	}
+	output, err := yaml.Marshal(overlay)
 	if err != nil {
 		return nil, fmt.Errorf("serialize values: %w", err)
 	}

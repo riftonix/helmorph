@@ -15,7 +15,10 @@ import (
 func TestConvertBaseline(t *testing.T) {
 	t.Parallel()
 
-	valuesYAML, err := Convert(context.Background(), ocichart.DefaultLoader(), ocichart.Source{}, readTestData(t, "baseline-deployment.yaml"), testReleaseName)
+	valuesYAML, err := Convert(context.Background(), ocichart.DefaultLoader(), ConvertOptions{
+		Manifest:    readTestData(t, "baseline-deployment.yaml"),
+		ReleaseName: testReleaseName,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -24,8 +27,8 @@ func TestConvertBaseline(t *testing.T) {
 	if _, found := values.Object["extraDeploy"]; found {
 		t.Fatal("converted values must not contain extraDeploy")
 	}
-	if got := values.Object["releasePrefix"]; got != "-" {
-		t.Fatalf("unexpected releasePrefix: %#v", got)
+	if _, found := values.Object["releasePrefix"]; found {
+		t.Fatalf("converted values must not emit releasePrefix: %#v", values.Object["releasePrefix"])
 	}
 	deployment, found, err := unstructured.NestedMap(values.Object, "deployments", "web")
 	if err != nil || !found {
@@ -106,7 +109,10 @@ func TestConvertRejectsUnsupportedDeploymentShape(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := Convert(context.Background(), ocichart.DefaultLoader(), ocichart.Source{}, variantYAML, testReleaseName); err == nil {
+			if _, err := Convert(context.Background(), ocichart.DefaultLoader(), ConvertOptions{
+				Manifest:    variantYAML,
+				ReleaseName: testReleaseName,
+			}); err == nil {
 				t.Fatalf("expected Convert to reject %s", test.name)
 			}
 		})
@@ -118,7 +124,10 @@ func TestConvertIgnoresKeyOrderAndTopLevelStatus(t *testing.T) {
 
 	ctx := context.Background()
 	loader := ocichart.DefaultLoader()
-	baselineValues, err := Convert(ctx, loader, ocichart.Source{}, readTestData(t, "baseline-deployment.yaml"), testReleaseName)
+	baselineValues, err := Convert(ctx, loader, ConvertOptions{
+		Manifest:    readTestData(t, "baseline-deployment.yaml"),
+		ReleaseName: testReleaseName,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +138,10 @@ func TestConvertIgnoresKeyOrderAndTopLevelStatus(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	variantValues, err := Convert(ctx, loader, ocichart.Source{}, variantYAML, testReleaseName)
+	variantValues, err := Convert(ctx, loader, ConvertOptions{
+		Manifest:    variantYAML,
+		ReleaseName: testReleaseName,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,7 +167,10 @@ func TestConvertRejectsChangedSelector(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err = Convert(context.Background(), ocichart.DefaultLoader(), ocichart.Source{}, variantYAML, testReleaseName)
+	_, err = Convert(context.Background(), ocichart.DefaultLoader(), ConvertOptions{
+		Manifest:    variantYAML,
+		ReleaseName: testReleaseName,
+	})
 	if err == nil || !strings.Contains(err.Error(), "spec.selector.matchLabels.app.kubernetes.io/name") {
 		t.Fatalf("expected selector field path, got %v", err)
 	}
@@ -171,7 +186,10 @@ func TestConvertRejectsMissingField(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err = Convert(context.Background(), ocichart.DefaultLoader(), ocichart.Source{}, variantYAML, testReleaseName)
+	_, err = Convert(context.Background(), ocichart.DefaultLoader(), ConvertOptions{
+		Manifest:    variantYAML,
+		ReleaseName: testReleaseName,
+	})
 	if err == nil || !strings.Contains(err.Error(), "spec.progressDeadlineSeconds") {
 		t.Fatalf("expected missing field path, got %v", err)
 	}
@@ -204,10 +222,17 @@ func TestVerifyValuesAcceptsMultipleContainers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Convert(ctx, loader, ocichart.Source{}, reference, testReleaseName); err == nil {
+	if _, err := Convert(ctx, loader, ConvertOptions{
+		Manifest:    reference,
+		ReleaseName: testReleaseName,
+	}); err == nil {
 		t.Fatal("expected Convert to reject multiple containers")
 	}
-	if err := VerifyValues(ctx, loader, ocichart.Source{}, values, reference, testReleaseName); err != nil {
+	if err := VerifyValues(ctx, loader, VerifyOptions{
+		Values:      values,
+		Reference:   reference,
+		ReleaseName: testReleaseName,
+	}); err != nil {
 		t.Fatalf("verify values with multiple containers: %v", err)
 	}
 }
@@ -233,6 +258,290 @@ func TestVerifyPreservesListOrder(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "spec.template.spec.containers[0].args[0]") {
 		t.Fatalf("expected list item path, got %v", err)
 	}
+}
+
+func TestVerifyValuesWithBaseValues(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	loader := ocichart.DefaultLoader()
+	reference := readTestData(t, "baseline-deployment.yaml")
+
+	base1 := []byte("defaultImage: nginx\ndefaultImageTag: \"1.26.0\"\n")
+	base2 := []byte("defaultImageTag: \"1.27.5\"\n")
+	overlay := []byte("deployments:\n  web:\n    replicas: 3\n    containers:\n      app: {}\n")
+
+	t.Run("merges base layers left-to-right beneath overlay", func(t *testing.T) {
+		t.Parallel()
+		err := VerifyValues(ctx, loader, VerifyOptions{
+			BaseValues:  [][]byte{base1, base2},
+			Values:      overlay,
+			Reference:   reference,
+			ReleaseName: testReleaseName,
+		})
+		if err != nil {
+			t.Fatalf("expected layered values to match reference: %v", err)
+		}
+	})
+
+	t.Run("reversed base order changes effective tag and fails verification", func(t *testing.T) {
+		t.Parallel()
+		err := VerifyValues(ctx, loader, VerifyOptions{
+			BaseValues:  [][]byte{base2, base1},
+			Values:      overlay,
+			Reference:   reference,
+			ReleaseName: testReleaseName,
+		})
+		if err == nil || !strings.Contains(err.Error(), "spec.template.spec.containers[0].image") {
+			t.Fatalf("expected container image mismatch, got %v", err)
+		}
+	})
+
+	t.Run("rejects extra resource from base when not disabled", func(t *testing.T) {
+		t.Parallel()
+		baseWithExtra := []byte(`defaultImage: nginx
+defaultImageTag: "1.27.5"
+services:
+  api:
+    ports:
+      - port: 80
+        targetPort: 8080
+`)
+		err := VerifyValues(ctx, loader, VerifyOptions{
+			BaseValues:  [][]byte{baseWithExtra},
+			Values:      overlay,
+			Reference:   reference,
+			ReleaseName: testReleaseName,
+		})
+		if err == nil || !strings.Contains(err.Error(), "unexpected resource") || !strings.Contains(err.Error(), "Service") {
+			t.Fatalf("expected unexpected Service error, got %v", err)
+		}
+	})
+
+	t.Run("accepts overlay disabling extra base resource", func(t *testing.T) {
+		t.Parallel()
+		baseWithExtra := []byte(`defaultImage: nginx
+defaultImageTag: "1.27.5"
+services:
+  api:
+    ports:
+      - port: 80
+        targetPort: 8080
+`)
+		overlayDisabling := []byte(`services:
+  api:
+    disabled: true
+deployments:
+  web:
+    replicas: 3
+    containers:
+      app: {}
+`)
+		err := VerifyValues(ctx, loader, VerifyOptions{
+			BaseValues:  [][]byte{baseWithExtra},
+			Values:      overlayDisabling,
+			Reference:   reference,
+			ReleaseName: testReleaseName,
+		})
+		if err != nil {
+			t.Fatalf("expected disabled extra service to verify: %v", err)
+		}
+	})
+
+	t.Run("rejects malformed base values", func(t *testing.T) {
+		t.Parallel()
+		err := VerifyValues(ctx, loader, VerifyOptions{
+			BaseValues:  [][]byte{[]byte("- not-a-map\n")},
+			Values:      overlay,
+			Reference:   reference,
+			ReleaseName: testReleaseName,
+		})
+		if err == nil || !strings.Contains(err.Error(), "parse base values #1") {
+			t.Fatalf("expected base values parse error, got %v", err)
+		}
+	})
+}
+
+func TestConvertWithBaseValues(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	loader := ocichart.DefaultLoader()
+	baseline := readTestData(t, "baseline-deployment.yaml")
+
+	base1 := []byte("defaultImage: nginx\ndefaultImageTag: \"1.26.0\"\n")
+	base2 := []byte("defaultImageTag: \"1.27.5\"\n")
+
+	t.Run("prunes defaults satisfied by multiple base files in order", func(t *testing.T) {
+		t.Parallel()
+		valuesYAML, err := Convert(ctx, loader, ConvertOptions{
+			Manifest:    baseline,
+			ReleaseName: testReleaseName,
+			BaseValues:  [][]byte{base1, base2},
+		})
+		if err != nil {
+			t.Fatalf("convert failed: %v", err)
+		}
+		values := decodeValues(t, valuesYAML)
+		app, found, err := unstructured.NestedMap(values.Object, "deployments", "web", "containers", "app")
+		if err != nil || !found {
+			t.Fatalf("missing deployments.web.containers.app: found=%v err=%v", found, err)
+		}
+		if len(app) != 0 {
+			t.Fatalf("expected image and imageTag to be pruned, got %#v", app)
+		}
+		if err := VerifyValues(ctx, loader, VerifyOptions{
+			BaseValues:  [][]byte{base1, base2},
+			Values:      valuesYAML,
+			Reference:   baseline,
+			ReleaseName: testReleaseName,
+		}); err != nil {
+			t.Fatalf("verify converted overlay failed: %v", err)
+		}
+	})
+
+	t.Run("reversed base order keeps imageTag in overlay", func(t *testing.T) {
+		t.Parallel()
+		valuesYAML, err := Convert(ctx, loader, ConvertOptions{
+			Manifest:    baseline,
+			ReleaseName: testReleaseName,
+			BaseValues:  [][]byte{base2, base1},
+		})
+		if err != nil {
+			t.Fatalf("convert failed: %v", err)
+		}
+		values := decodeValues(t, valuesYAML)
+		app, found, err := unstructured.NestedMap(values.Object, "deployments", "web", "containers", "app")
+		if err != nil || !found {
+			t.Fatalf("missing deployments.web.containers.app: found=%v err=%v", found, err)
+		}
+		if app["imageTag"] != "1.27.5" {
+			t.Fatalf("expected imageTag 1.27.5 to be retained, got %#v", app)
+		}
+		if _, hasImage := app["image"]; hasImage {
+			t.Fatalf("expected image to be pruned from base1, got %#v", app)
+		}
+	})
+
+	t.Run("emits empty overlay when base already reproduces deployment", func(t *testing.T) {
+		t.Parallel()
+		valuesYAML, err := Convert(ctx, loader, ConvertOptions{
+			Manifest:    baseline,
+			ReleaseName: testReleaseName,
+			BaseValues:  [][]byte{readTestData(t, "baseline-values.yaml")},
+		})
+		if err != nil {
+			t.Fatalf("convert failed: %v", err)
+		}
+		if strings.TrimSpace(string(valuesYAML)) != "{}" {
+			t.Fatalf("expected empty YAML mapping, got %q", string(valuesYAML))
+		}
+	})
+
+	t.Run("supports unprefixed name via releasePrefix dash in base and retains unsatisfied fields", func(t *testing.T) {
+		t.Parallel()
+		unprefixed := readBaseline(t).DeepCopy()
+		unprefixed.SetName("web")
+		unprefixedYAML, err := yaml.Marshal(unprefixed.Object)
+		if err != nil {
+			t.Fatal(err)
+		}
+		base := []byte("releasePrefix: \"-\"\n")
+		valuesYAML, err := Convert(ctx, loader, ConvertOptions{
+			Manifest:    unprefixedYAML,
+			ReleaseName: testReleaseName,
+			BaseValues:  [][]byte{base},
+		})
+		if err != nil {
+			t.Fatalf("convert failed: %v", err)
+		}
+		values := decodeValues(t, valuesYAML)
+		if _, hasPrefix := values.Object["releasePrefix"]; hasPrefix {
+			t.Fatalf("overlay must not repeat releasePrefix from base: %#v", values.Object)
+		}
+		app, found, err := unstructured.NestedMap(values.Object, "deployments", "web", "containers", "app")
+		if err != nil || !found || app["image"] != "nginx" || app["imageTag"] != "1.27.5" {
+			t.Fatalf("expected unsatisfied image and imageTag to remain, got %#v", app)
+		}
+	})
+
+	t.Run("disables extra deployment, service, extraDeploy, and envs from base", func(t *testing.T) {
+		t.Parallel()
+		base := []byte(`defaultImage: nginx
+defaultImageTag: "1.27.5"
+deployments:
+  other:
+    replicas: 1
+    containers:
+      app: {}
+services:
+  api:
+    ports:
+      - port: 80
+        targetPort: 8080
+  alreadyOff:
+    disabled: true
+    ports:
+      - port: 80
+        targetPort: 8080
+extraDeploy:
+  cm: |
+    apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: raw-cm
+      namespace: default
+envs:
+  APP_ENV: prod
+`)
+		valuesYAML, err := Convert(ctx, loader, ConvertOptions{
+			Manifest:    baseline,
+			ReleaseName: testReleaseName,
+			BaseValues:  [][]byte{base},
+		})
+		if err != nil {
+			t.Fatalf("convert failed: %v", err)
+		}
+		values := decodeValues(t, valuesYAML)
+		otherDisabled, found, err := unstructured.NestedBool(values.Object, "deployments", "other", "disabled")
+		if err != nil || !found || !otherDisabled {
+			t.Fatalf("expected deployments.other.disabled=true, got found=%v val=%v err=%v", found, otherDisabled, err)
+		}
+		svcDisabled, found, err := unstructured.NestedBool(values.Object, "services", "api", "disabled")
+		if err != nil || !found || !svcDisabled {
+			t.Fatalf("expected services.api.disabled=true, got found=%v val=%v err=%v", found, svcDisabled, err)
+		}
+		if _, exists, _ := unstructured.NestedFieldNoCopy(values.Object, "services", "alreadyOff"); exists {
+			t.Fatalf("already-disabled services.alreadyOff should not appear in overlay: %#v", values.Object)
+		}
+		if val, exists := values.Object["envs"]; !exists || val != nil {
+			t.Fatalf("expected envs: null in overlay, exists=%v val=%#v", exists, val)
+		}
+		extraMap, found, err := unstructured.NestedMap(values.Object, "extraDeploy")
+		if err != nil || !found {
+			t.Fatalf("expected extraDeploy.cm: null in overlay, got %#v", values.Object)
+		}
+		if val, exists := extraMap["cm"]; !exists || val != nil {
+			t.Fatalf("expected extraDeploy.cm: null, exists=%v val=%#v", exists, val)
+		}
+	})
+
+	t.Run("rejects unprefixed deployment without base releasePrefix", func(t *testing.T) {
+		t.Parallel()
+		unprefixed := readBaseline(t).DeepCopy()
+		unprefixed.SetName("web")
+		unprefixedYAML, err := yaml.Marshal(unprefixed.Object)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = Convert(ctx, loader, ConvertOptions{
+			Manifest:    unprefixedYAML,
+			ReleaseName: testReleaseName,
+		})
+		if err == nil || !strings.Contains(err.Error(), `does not match effective NXS naming prefix "prototype-"`) {
+			t.Fatalf("expected naming mismatch error, got %v", err)
+		}
+	})
 }
 
 func decodeValues(t *testing.T, data []byte) *unstructured.Unstructured {

@@ -11,24 +11,38 @@ import (
 	chart "helm.sh/helm/v4/pkg/chart/v2"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"sigs.k8s.io/yaml"
 )
 
-// VerifyValues renders supplied values and compares the full result with the reference Deployment.
-func VerifyValues(ctx context.Context, loader *ocichart.Loader, source ocichart.Source, valuesYAML, referenceYAML []byte, releaseName string) error {
-	loaded, err := loader.Load(ctx, source)
+// VerifyOptions configures Helm values verification against a reference Deployment.
+type VerifyOptions struct {
+	Source      ocichart.Source
+	Values      []byte
+	Reference   []byte
+	ReleaseName string
+	BaseValues  [][]byte
+}
+
+// VerifyValues merges any base layers beneath the supplied values, renders the result,
+// and strictly compares the full output with the reference Deployment.
+func VerifyValues(ctx context.Context, loader *ocichart.Loader, opts VerifyOptions) error {
+	loaded, err := loader.Load(ctx, opts.Source)
 	if err != nil {
 		return err
 	}
-	reference, err := ReadSingleDeployment(referenceYAML)
+	reference, err := ReadSingleDeployment(opts.Reference)
 	if err != nil {
 		return fmt.Errorf("reference Deployment: %w", err)
 	}
-	values := map[string]any{}
-	if err := yaml.Unmarshal(valuesYAML, &values); err != nil {
+	baseLayers, err := parseBaseValues(opts.BaseValues)
+	if err != nil {
+		return err
+	}
+	valuesLayer, err := parseValuesYAML(opts.Values)
+	if err != nil {
 		return fmt.Errorf("parse values: %w", err)
 	}
-	return renderAndVerify(loaded, values, reference, releaseName)
+	merged := mergeValueMaps(append(baseLayers, valuesLayer)...)
+	return renderAndVerify(loaded, merged, reference, opts.ReleaseName)
 }
 
 func renderAndVerify(loaded *chart.Chart, values map[string]any, reference *unstructured.Unstructured, releaseName string) error {

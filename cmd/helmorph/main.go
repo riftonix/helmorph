@@ -16,6 +16,7 @@ import (
 type chartFlags struct {
 	chartSource ocichart.Source
 	releaseName string
+	baseValues  []string
 }
 
 type chartSourceValue struct {
@@ -76,7 +77,20 @@ func newRootCmd(loader *ocichart.Loader) *cobra.Command {
 func addChartFlags(cmd *cobra.Command, opts *chartFlags) {
 	cmd.Flags().Var(&chartSourceValue{target: &opts.chartSource}, "chart-source", "OCI chart source, optionally tagged :3.2.5 (default: official NXS registry).")
 	cmd.Flags().StringVar(&opts.releaseName, "release-name", "", "Helm release name used for rendering and verification.")
+	cmd.Flags().StringArrayVar(&opts.baseValues, "base-values", nil, "Path to a base Helm values YAML file (repeatable; merged left-to-right before overlay).")
 	_ = cmd.MarkFlagRequired("release-name")
+}
+
+func readBaseValues(paths []string) ([][]byte, error) {
+	layers := make([][]byte, len(paths))
+	for i, path := range paths {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("read base values %q: %w", path, err)
+		}
+		layers[i] = data
+	}
+	return layers, nil
 }
 
 func newConvertCmd(loader *ocichart.Loader) *cobra.Command {
@@ -91,7 +105,16 @@ func newConvertCmd(loader *ocichart.Loader) *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("read input %q: %w", manifestPath, err)
 			}
-			values, err := helmorph.Convert(cmd.Context(), loader, opts.chartSource, manifest, opts.releaseName)
+			baseValues, err := readBaseValues(opts.baseValues)
+			if err != nil {
+				return err
+			}
+			values, err := helmorph.Convert(cmd.Context(), loader, helmorph.ConvertOptions{
+				Source:      opts.chartSource,
+				Manifest:    manifest,
+				ReleaseName: opts.releaseName,
+				BaseValues:  baseValues,
+			})
 			if err != nil {
 				return fmt.Errorf("convert: %w", err)
 			}
@@ -110,7 +133,7 @@ func newVerifyCmd(loader *ocichart.Loader) *cobra.Command {
 	var valuesPath, referencePath string
 	cmd := &cobra.Command{
 		Use:   "verify",
-		Short: "Check whether Helm values reproduce a reference apps/v1 Deployment. Diagnostics are written to stderr; stdout stays empty.",
+		Short: "Check whether Helm values (optionally layered over --base-values) reproduce a reference apps/v1 Deployment. Diagnostics are written to stderr; stdout stays empty.",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			values, err := os.ReadFile(valuesPath)
@@ -121,7 +144,17 @@ func newVerifyCmd(loader *ocichart.Loader) *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("read reference %q: %w", referencePath, err)
 			}
-			if err := helmorph.VerifyValues(cmd.Context(), loader, opts.chartSource, values, reference, opts.releaseName); err != nil {
+			baseValues, err := readBaseValues(opts.baseValues)
+			if err != nil {
+				return err
+			}
+			if err := helmorph.VerifyValues(cmd.Context(), loader, helmorph.VerifyOptions{
+				Source:      opts.chartSource,
+				Values:      values,
+				Reference:   reference,
+				ReleaseName: opts.releaseName,
+				BaseValues:  baseValues,
+			}); err != nil {
 				return fmt.Errorf("verify: %w", err)
 			}
 			return nil

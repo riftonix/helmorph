@@ -1,4 +1,4 @@
-package native
+package nxs
 
 import (
 	"list"
@@ -18,7 +18,24 @@ input: {
 	}
 }
 
-output: {
+#targetDeploymentKey: (#ResourceKey & {#name: input.metadata.name}).key
+
+let _baseDeployments = [
+	for k, v in context.base if k == "deployments" && v != null {v},
+	{},
+][0]
+
+let _baseTargetDisabled = [
+	for k, v in _baseDeployments if k == #targetDeploymentKey && v != null {
+		[for dk, dv in v if dk == "disabled" && dv == true {true}, false][0]
+	},
+	false,
+][0]
+
+output: deployments: "\(#targetDeploymentKey)": {
+	if _baseTargetDisabled {
+		disabled: false
+	}
 	replicas: input.spec.replicas
 	containers: {
 		for container in input.spec.template.spec.containers {

@@ -8,4 +8,4 @@ Chart-dependent tests use the official `nxs-universal-chart` version `3.2.5` arc
 
 Run `go test ./...` with registry access and an empty chart cache. The tests fetch the chart through the same anonymous OCI resolver as `convert` and `verify`, verify its digest and metadata, and store it under `os.UserCacheDir()/helmorph/charts/`. A test that cannot resolve the chart fails rather than skipping rendering.
 
-Later runs reuse the verified archive without contacting the registry. Baseline rendering uses release name `prototype`, namespace `default`, Kubernetes version `v1.31.0`, and the default API version set from the pinned Helm SDK.
+Later runs reuse the verified archive without contacting the registry. Baseline rendering uses release name `prototype` (default NXS prefixed resource name `prototype-web`, without `releasePrefix: "-"`), namespace `default`, Kubernetes version `v1.31.0`, and the default API version set from the pinned Helm SDK.
