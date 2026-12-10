@@ -177,23 +177,43 @@ func TestConvertRejectsChangedSelector(t *testing.T) {
 	}
 }
 
-func TestConvertRejectsMissingField(t *testing.T) {
+func TestConvertNormalizesDefaultProgressDeadlineAndRejectsNonDefault(t *testing.T) {
 	t.Parallel()
 
-	variant := readBaseline(t).DeepCopy()
-	unstructured.RemoveNestedField(variant.Object, "spec", "progressDeadlineSeconds")
-	variantYAML, err := yaml.Marshal(variant.Object)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	_, err = Convert(context.Background(), ocichart.DefaultLoader(), ConvertOptions{
-		Manifest:    variantYAML,
-		ReleaseName: testReleaseName,
+	t.Run("omitted default progressDeadlineSeconds matches NXS default 600", func(t *testing.T) {
+		t.Parallel()
+		variant := readBaseline(t).DeepCopy()
+		unstructured.RemoveNestedField(variant.Object, "spec", "progressDeadlineSeconds")
+		variantYAML, err := yaml.Marshal(variant.Object)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Convert(context.Background(), ocichart.DefaultLoader(), ConvertOptions{
+			Manifest:    variantYAML,
+			ReleaseName: testReleaseName,
+		}); err != nil {
+			t.Fatalf("expected default progressDeadlineSeconds to normalize cleanly, got %v", err)
+		}
 	})
-	if err == nil || !strings.Contains(err.Error(), "spec.progressDeadlineSeconds") {
-		t.Fatalf("expected missing field path, got %v", err)
-	}
+
+	t.Run("non-default progressDeadlineSeconds still reports mismatch", func(t *testing.T) {
+		t.Parallel()
+		variant := readBaseline(t).DeepCopy()
+		if err := unstructured.SetNestedField(variant.Object, int64(300), "spec", "progressDeadlineSeconds"); err != nil {
+			t.Fatal(err)
+		}
+		variantYAML, err := yaml.Marshal(variant.Object)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = Convert(context.Background(), ocichart.DefaultLoader(), ConvertOptions{
+			Manifest:    variantYAML,
+			ReleaseName: testReleaseName,
+		})
+		if err == nil || !strings.Contains(err.Error(), "spec.progressDeadlineSeconds") {
+			t.Fatalf("expected spec.progressDeadlineSeconds mismatch, got %v", err)
+		}
+	})
 }
 
 func TestVerifyRejectsExtraResource(t *testing.T) {
@@ -207,7 +227,7 @@ func TestVerifyRejectsExtraResource(t *testing.T) {
 			"namespace": testNamespace,
 		},
 	}}
-	err := manifest.Verify(readBaseline(t), []*unstructured.Unstructured{readBaseline(t), extra})
+	err := manifest.VerifySet([]*unstructured.Unstructured{readBaseline(t)}, []*unstructured.Unstructured{readBaseline(t), extra}, testNamespace).Err()
 	if err == nil || !strings.Contains(err.Error(), "unexpected resource") || !strings.Contains(err.Error(), "ConfigMap") || !strings.Contains(err.Error(), "extra") {
 		t.Fatalf("expected extra resource identity, got %v", err)
 	}
@@ -255,9 +275,96 @@ func TestVerifyPreservesListOrder(t *testing.T) {
 	if err := unstructured.SetNestedSlice(actual.Object, containers, "spec", "template", "spec", "containers"); err != nil {
 		t.Fatal(err)
 	}
-	err = manifest.Verify(expected, []*unstructured.Unstructured{actual})
+	err = manifest.VerifySet([]*unstructured.Unstructured{expected}, []*unstructured.Unstructured{actual}, testNamespace).Err()
 	if err == nil || !strings.Contains(err.Error(), "spec.template.spec.containers[0].args[0]") {
 		t.Fatalf("expected list item path, got %v", err)
+	}
+}
+
+func TestVerifyValuesMultiResourceAndMigrationNormalization(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	loader := ocichart.DefaultLoader()
+	values := []byte(`deployments:
+  web:
+    replicas: 2
+    containers:
+      app:
+        image: nginx
+        imageTag: "1.27.5"
+services:
+  web:
+    ports:
+      - name: http
+        port: 80
+        targetPort: 8080
+`)
+	reference := []byte(`NAME: prototype
+NAMESPACE: prod
+STATUS: deployed
+MANIFEST:
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prototype-web
+  uid: "live-uid-123"
+  resourceVersion: "42"
+  labels:
+    helm.sh/chart: legacy-chart-0.9.0
+    app.kubernetes.io/name: legacy-name
+    app.kubernetes.io/instance: prototype
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: prototype
+      app.kubernetes.io/instance: prototype
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: legacy-name
+        app.kubernetes.io/instance: prototype
+    spec:
+      containers:
+        - name: app
+          image: nginx:1.27.5
+status:
+  availableReplicas: 2
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prototype-web
+  labels:
+    helm.sh/chart: legacy-chart-0.9.0
+spec:
+  selector:
+    app.kubernetes.io/name: prototype
+    app.kubernetes.io/instance: prototype
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+NOTES:
+Deployed!
+`)
+
+	if err := VerifyValues(ctx, loader, VerifyOptions{
+		Values:    values,
+		Reference: reference,
+	}); err != nil {
+		t.Fatalf("expected multi-resource migration verify to pass, got %v", err)
+	}
+
+	// Ensure selector drift is NOT ignored by normalization.
+	driftedSelector := bytes.Replace(reference, []byte("      app.kubernetes.io/name: prototype\n"), []byte("      app.kubernetes.io/name: legacy-name\n"), 1)
+	if err := VerifyValues(ctx, loader, VerifyOptions{
+		Values:    values,
+		Reference: driftedSelector,
+	}); err == nil || !strings.Contains(err.Error(), "spec.selector.matchLabels.app.kubernetes.io/name") {
+		t.Fatalf("expected selector mismatch error, got %v", err)
 	}
 }
 

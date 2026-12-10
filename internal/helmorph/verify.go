@@ -13,7 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
-// VerifyOptions configures Helm values verification against a reference Deployment.
+// VerifyOptions configures Helm values verification against a reference resource set.
 type VerifyOptions struct {
 	Source      ocichart.Source
 	Values      []byte
@@ -25,7 +25,7 @@ type VerifyOptions struct {
 }
 
 // VerifyValues merges any base layers beneath the supplied values, renders the result,
-// and compares the full output with the reference Deployment.
+// and compares the full normalized rendered resource set against the reference manifests.
 func VerifyValues(ctx context.Context, loader *ocichart.Loader, opts VerifyOptions) error {
 	loaded, err := loader.Load(ctx, opts.Source)
 	if err != nil {
@@ -33,7 +33,7 @@ func VerifyValues(ctx context.Context, loader *ocichart.Loader, opts VerifyOptio
 	}
 	parsed, err := input.Parse(opts.Reference)
 	if err != nil {
-		return fmt.Errorf("reference Deployment: %w", err)
+		return fmt.Errorf("reference manifests: %w", err)
 	}
 	releaseName, inferred, err := input.ResolveReleaseName(opts.ReleaseName, parsed)
 	if err != nil {
@@ -46,10 +46,6 @@ func VerifyValues(ctx context.Context, loader *ocichart.Loader, opts VerifyOptio
 	if err != nil {
 		return err
 	}
-	reference, err := selectSingleDeployment(parsed.Resources)
-	if err != nil {
-		return fmt.Errorf("reference Deployment: %w", err)
-	}
 	baseLayers, err := parseBaseValues(opts.BaseValues)
 	if err != nil {
 		return err
@@ -59,7 +55,11 @@ func VerifyValues(ctx context.Context, loader *ocichart.Loader, opts VerifyOptio
 		return fmt.Errorf("parse values: %w", err)
 	}
 	merged := mergeValueMaps(append(baseLayers, valuesLayer)...)
-	return renderAndVerify(loaded, merged, reference, releaseName, renderNamespace)
+	report, err := renderAndVerifySet(loaded, merged, parsed.Resources, releaseName, renderNamespace)
+	if err != nil {
+		return err
+	}
+	return report.Err()
 }
 
 func renderAndVerify(loaded *chart.Chart, values map[string]any, reference *unstructured.Unstructured, releaseName, renderNamespace string) error {
@@ -70,21 +70,25 @@ func renderAndVerify(loaded *chart.Chart, values map[string]any, reference *unst
 	if namespace == "" {
 		namespace = reference.GetNamespace()
 	}
-	if namespace == "" {
-		namespace = metav1.NamespaceDefault
-	}
-	if reference.GetNamespace() == "" {
-		reference = reference.DeepCopy()
-		reference.SetNamespace(namespace)
-	}
-
-	renderedYAML, err := renderMap(loaded, values, releaseName, namespace)
+	report, err := renderAndVerifySet(loaded, values, []*unstructured.Unstructured{reference}, releaseName, namespace)
 	if err != nil {
 		return err
 	}
+	return report.Err()
+}
+
+func renderAndVerifySet(loaded *chart.Chart, values map[string]any, references []*unstructured.Unstructured, releaseName, renderNamespace string) (*manifest.VerifyReport, error) {
+	namespace := renderNamespace
+	if namespace == "" {
+		namespace = metav1.NamespaceDefault
+	}
+	renderedYAML, err := renderMap(loaded, values, releaseName, namespace)
+	if err != nil {
+		return nil, err
+	}
 	rendered, err := manifest.Decode(renderedYAML)
 	if err != nil {
-		return fmt.Errorf("read rendered resources: %w", err)
+		return nil, fmt.Errorf("read rendered resources: %w", err)
 	}
-	return manifest.Verify(reference, rendered)
+	return manifest.VerifySet(references, rendered, namespace), nil
 }
