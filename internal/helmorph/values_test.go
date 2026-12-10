@@ -200,7 +200,7 @@ func TestPruneOverlay(t *testing.T) {
 			},
 		}
 
-		got := pruneOverlay(loaded, base, overlay, target, testReleaseName)
+		got := pruneOverlay(loaded, base, overlay, target, testReleaseName, "")
 		want := map[string]any{
 			"deployments": map[string]any{
 				"web": map[string]any{
@@ -230,7 +230,7 @@ func TestPruneOverlay(t *testing.T) {
 			},
 		}
 
-		got := pruneOverlay(loaded, base, overlay, target, testReleaseName)
+		got := pruneOverlay(loaded, base, overlay, target, testReleaseName, "")
 		if len(got) != 0 {
 			t.Fatalf("expected empty overlay, got %#v", got)
 		}
@@ -262,7 +262,7 @@ func TestPruneOverlay(t *testing.T) {
 			},
 		}
 
-		got := pruneOverlay(loaded, base, overlay, target, testReleaseName)
+		got := pruneOverlay(loaded, base, overlay, target, testReleaseName, "")
 		if !reflect.DeepEqual(got, overlay) {
 			t.Fatalf("expected unsatisfied fields and disablement to be preserved:\ngot:  %#v\nwant: %#v", got, overlay)
 		}

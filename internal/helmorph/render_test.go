@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/riftonix/helmorph/internal/manifest"
 	"github.com/riftonix/helmorph/internal/ocichart"
 	chart "helm.sh/helm/v4/pkg/chart/v2"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -56,14 +57,14 @@ func TestRenderBaseline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rendered, err := DecodeResources(renderedYAML)
+	rendered, err := manifest.Decode(renderedYAML)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(rendered) != 1 {
 		t.Fatalf("expected exactly one rendered resource, got %d", len(rendered))
 	}
-	if err := Verify(readBaseline(t), rendered); err != nil {
+	if err := manifest.Verify(readBaseline(t), rendered); err != nil {
 		t.Fatalf("hand-written values do not reproduce baseline: %v", err)
 	}
 

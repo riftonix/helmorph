@@ -2,9 +2,7 @@ package helmorph
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"slices"
 	"strings"
@@ -13,8 +11,6 @@ import (
 	"helm.sh/helm/v4/pkg/chart/common/util"
 	chart "helm.sh/helm/v4/pkg/chart/v2"
 	"helm.sh/helm/v4/pkg/engine"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	k8syaml "k8s.io/apimachinery/pkg/util/yaml"
 	"sigs.k8s.io/yaml"
 )
 
@@ -66,24 +62,4 @@ func fixedCapabilities() *common.Capabilities {
 		Minor:   "31",
 	}
 	return capabilities
-}
-
-// DecodeResources reads all non-empty YAML documents as unstructured resources.
-func DecodeResources(data []byte) ([]*unstructured.Unstructured, error) {
-	decoder := k8syaml.NewYAMLOrJSONDecoder(bytes.NewReader(data), 4096)
-	var resources []*unstructured.Unstructured
-	for document := 1; ; document++ {
-		resource := &unstructured.Unstructured{}
-		err := decoder.Decode(resource)
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return nil, fmt.Errorf("decode YAML document %d: %w", document, err)
-		}
-		if len(resource.Object) > 0 {
-			resources = append(resources, resource)
-		}
-	}
-	return resources, nil
 }

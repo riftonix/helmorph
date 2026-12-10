@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/riftonix/helmorph/internal/manifest"
 	"github.com/riftonix/helmorph/internal/ocichart"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/yaml"
@@ -206,7 +207,7 @@ func TestVerifyRejectsExtraResource(t *testing.T) {
 			"namespace": testNamespace,
 		},
 	}}
-	err := Verify(readBaseline(t), []*unstructured.Unstructured{readBaseline(t), extra})
+	err := manifest.Verify(readBaseline(t), []*unstructured.Unstructured{readBaseline(t), extra})
 	if err == nil || !strings.Contains(err.Error(), "unexpected resource") || !strings.Contains(err.Error(), "ConfigMap") || !strings.Contains(err.Error(), "extra") {
 		t.Fatalf("expected extra resource identity, got %v", err)
 	}
@@ -254,7 +255,7 @@ func TestVerifyPreservesListOrder(t *testing.T) {
 	if err := unstructured.SetNestedSlice(actual.Object, containers, "spec", "template", "spec", "containers"); err != nil {
 		t.Fatal(err)
 	}
-	err = Verify(expected, []*unstructured.Unstructured{actual})
+	err = manifest.Verify(expected, []*unstructured.Unstructured{actual})
 	if err == nil || !strings.Contains(err.Error(), "spec.template.spec.containers[0].args[0]") {
 		t.Fatalf("expected list item path, got %v", err)
 	}
