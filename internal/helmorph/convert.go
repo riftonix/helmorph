@@ -1,12 +1,13 @@
 package helmorph
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 
+	"github.com/riftonix/helmorph/internal/input"
+	"github.com/riftonix/helmorph/internal/manifest"
 	"github.com/riftonix/helmorph/internal/mapping"
 	"github.com/riftonix/helmorph/internal/ocichart"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -15,7 +16,7 @@ import (
 
 // ReadSingleDeployment reads and validates one apps/v1 Deployment with metadata.name.
 func ReadSingleDeployment(data []byte) (*unstructured.Unstructured, error) {
-	parsed, err := ParseInput(data)
+	parsed, err := input.Parse(data)
 	if err != nil {
 		return nil, err
 	}
@@ -27,25 +28,16 @@ func selectSingleDeployment(resources []*unstructured.Unstructured) (*unstructur
 		return nil, errors.New("input contains no resources")
 	}
 	if len(resources) != 1 {
-		return nil, fmt.Errorf("input must contain exactly one resource, found %d; second resource is %s", len(resources), resourceIdentity(resources[1]))
+		return nil, fmt.Errorf("input must contain exactly one resource, found %d; second resource is %s", len(resources), manifest.Identity(resources[1]))
 	}
 	resource := resources[0]
 	if resource.GetAPIVersion() != "apps/v1" || resource.GetKind() != "Deployment" {
-		return nil, fmt.Errorf("unsupported input %s: expected apps/v1 Deployment", resourceIdentity(resource))
+		return nil, fmt.Errorf("unsupported input %s: expected apps/v1 Deployment", manifest.Identity(resource))
 	}
 	if resource.GetName() == "" {
 		return nil, errors.New("metadata.name is required")
 	}
 	return resource, nil
-}
-
-func resourceIdentity(resource *unstructured.Unstructured) string {
-	return fmt.Sprintf("%s %s/%s %s",
-		cmp.Or(resource.GetAPIVersion(), "<unknown-apiVersion>"),
-		cmp.Or(resource.GetNamespace(), "<default>"),
-		cmp.Or(resource.GetName(), "<unnamed>"),
-		cmp.Or(resource.GetKind(), "<unknown-kind>"),
-	)
 }
 
 // ConvertOptions configures native Deployment conversion.
@@ -65,22 +57,22 @@ func Convert(ctx context.Context, loader *ocichart.Loader, opts ConvertOptions) 
 	if err != nil {
 		return nil, err
 	}
-	parsed, err := ParseInput(opts.Manifest)
+	parsed, err := input.Parse(opts.Manifest)
 	if err != nil {
 		return nil, err
 	}
-	releaseName, inferred, err := ResolveReleaseName(opts.ReleaseName, parsed)
+	releaseName, inferred, err := input.ResolveReleaseName(opts.ReleaseName, parsed)
 	if err != nil {
 		return nil, err
 	}
 	if inferred && opts.Diagnostics != nil {
 		fmt.Fprintf(opts.Diagnostics, "helmorph: inferred --release-name=%s\n", releaseName)
 	}
-	renderNamespace, err := ResolveRenderNamespace(opts.Namespace, parsed)
+	renderNamespace, err := input.ResolveRenderNamespace(opts.Namespace, parsed)
 	if err != nil {
 		return nil, err
 	}
-	input, err := selectSingleDeployment(parsed.Resources)
+	target, err := selectSingleDeployment(parsed.Resources)
 	if err != nil {
 		return nil, err
 	}
@@ -89,16 +81,16 @@ func Convert(ctx context.Context, loader *ocichart.Loader, opts ConvertOptions) 
 		return nil, err
 	}
 	mergedBase := mergeValueMaps(baseLayers...)
-	overlay, err := mapping.MapDeployment(input, releaseName, mergedBase)
+	overlay, err := mapping.MapDeployment(target, releaseName, mergedBase)
 	if err != nil {
 		return nil, fmt.Errorf("convert Deployment: %w", err)
 	}
-	if err := renderAndVerify(loaded, mergeValueMaps(mergedBase, overlay), input, releaseName, renderNamespace); err != nil {
+	if err := renderAndVerify(loaded, mergeValueMaps(mergedBase, overlay), target, releaseName, renderNamespace); err != nil {
 		return nil, err
 	}
 	if len(opts.BaseValues) > 0 {
-		overlay = pruneOverlay(loaded, mergedBase, overlay, input, releaseName, renderNamespace)
-		if err := renderAndVerify(loaded, mergeValueMaps(mergedBase, overlay), input, releaseName, renderNamespace); err != nil {
+		overlay = pruneOverlay(loaded, mergedBase, overlay, target, releaseName, renderNamespace)
+		if err := renderAndVerify(loaded, mergeValueMaps(mergedBase, overlay), target, releaseName, renderNamespace); err != nil {
 			return nil, err
 		}
 	}

@@ -1,11 +1,11 @@
-package helmorph
+package input
 
 import (
 	"strings"
 	"testing"
 )
 
-func TestParseInputHelmGetAll(t *testing.T) {
+func TestParseHelmGetAll(t *testing.T) {
 	t.Parallel()
 
 	dump := `NAME: prototype
@@ -64,9 +64,9 @@ Release prototype deployed!
 Not valid YAML: [unclosed
 `
 
-	parsed, err := ParseInput([]byte(dump))
+	parsed, err := Parse([]byte(dump))
 	if err != nil {
-		t.Fatalf("ParseInput failed: %v", err)
+		t.Fatalf("Parse failed: %v", err)
 	}
 	if !parsed.IsHelmGetAll {
 		t.Fatalf("expected IsHelmGetAll=true")
@@ -88,13 +88,13 @@ Not valid YAML: [unclosed
 	}
 }
 
-func TestParseInputHelmGetAllManifestOnlyAndBOM(t *testing.T) {
+func TestParseHelmGetAllManifestOnlyAndBOM(t *testing.T) {
 	t.Parallel()
 
 	dump := "\xef\xbb\xbfNAME: demo\r\nSTATUS: deployed\r\nMANIFEST:\r\napiVersion: v1\r\nkind: ConfigMap\r\nmetadata:\r\n  name: demo-cfg\r\ndata:\r\n  note: |\r\n    NOTES:\r\n    still inside configmap\r\nNOTES:\r\nDone\r\n"
-	parsed, err := ParseInput([]byte(dump))
+	parsed, err := Parse([]byte(dump))
 	if err != nil {
-		t.Fatalf("ParseInput failed: %v", err)
+		t.Fatalf("Parse failed: %v", err)
 	}
 	if !parsed.IsHelmGetAll || parsed.ReleaseName != "demo" || parsed.Namespace != "" {
 		t.Fatalf("unexpected metadata: %+v", parsed)
@@ -108,7 +108,7 @@ func TestParseInputHelmGetAllManifestOnlyAndBOM(t *testing.T) {
 	}
 }
 
-func TestParseInputPlainMultiDocumentYAML(t *testing.T) {
+func TestParsePlainMultiDocumentYAML(t *testing.T) {
 	t.Parallel()
 
 	yamlInput := `---
@@ -122,9 +122,9 @@ kind: Service
 metadata:
   name: prototype-web
 `
-	parsed, err := ParseInput([]byte(yamlInput))
+	parsed, err := Parse([]byte(yamlInput))
 	if err != nil {
-		t.Fatalf("ParseInput failed: %v", err)
+		t.Fatalf("Parse failed: %v", err)
 	}
 	if parsed.IsHelmGetAll {
 		t.Fatalf("expected IsHelmGetAll=false")
@@ -134,7 +134,7 @@ metadata:
 	}
 }
 
-func TestParseInputErrors(t *testing.T) {
+func TestParseErrors(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -150,7 +150,7 @@ func TestParseInputErrors(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			_, err := ParseInput([]byte(tc.input))
+			_, err := Parse([]byte(tc.input))
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("expected error containing %q, got %v", tc.want, err)
 			}
@@ -163,7 +163,7 @@ func TestResolveReleaseName(t *testing.T) {
 
 	t.Run("explicit overrides helm get all", func(t *testing.T) {
 		t.Parallel()
-		parsed, err := ParseInput([]byte("NAME: old\nMANIFEST:\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg\n"))
+		parsed, err := Parse([]byte("NAME: old\nMANIFEST:\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg\n"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -175,7 +175,7 @@ func TestResolveReleaseName(t *testing.T) {
 
 	t.Run("from helm get all NAME header", func(t *testing.T) {
 		t.Parallel()
-		parsed, err := ParseInput([]byte("NAME: prototype\nMANIFEST:\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg\n"))
+		parsed, err := Parse([]byte("NAME: prototype\nMANIFEST:\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg\n"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -187,7 +187,7 @@ func TestResolveReleaseName(t *testing.T) {
 
 	t.Run("annotation takes precedence over instance label", func(t *testing.T) {
 		t.Parallel()
-		parsed, err := ParseInput([]byte(`apiVersion: v1
+		parsed, err := Parse([]byte(`apiVersion: v1
 kind: ConfigMap
 metadata:
   name: cfg
@@ -207,7 +207,7 @@ metadata:
 
 	t.Run("fallback to unambiguous app.kubernetes.io/instance label", func(t *testing.T) {
 		t.Parallel()
-		parsed, err := ParseInput([]byte(`apiVersion: v1
+		parsed, err := Parse([]byte(`apiVersion: v1
 kind: ConfigMap
 metadata:
   name: cfg1
@@ -230,7 +230,7 @@ metadata:
 
 	t.Run("conflicting release-name annotations fail", func(t *testing.T) {
 		t.Parallel()
-		parsed, err := ParseInput([]byte(`apiVersion: v1
+		parsed, err := Parse([]byte(`apiVersion: v1
 kind: ConfigMap
 metadata:
   name: cfg1
@@ -254,7 +254,7 @@ metadata:
 
 	t.Run("conflicting instance labels fail", func(t *testing.T) {
 		t.Parallel()
-		parsed, err := ParseInput([]byte(`apiVersion: v1
+		parsed, err := Parse([]byte(`apiVersion: v1
 kind: ConfigMap
 metadata:
   name: cfg1
@@ -278,7 +278,7 @@ metadata:
 
 	t.Run("missing metadata fails", func(t *testing.T) {
 		t.Parallel()
-		parsed, err := ParseInput([]byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg\n"))
+		parsed, err := Parse([]byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg\n"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -293,7 +293,7 @@ func TestResolveRenderNamespace(t *testing.T) {
 
 	t.Run("explicit overrides all", func(t *testing.T) {
 		t.Parallel()
-		parsed, err := ParseInput([]byte("NAME: p\nNAMESPACE: prod\nMANIFEST:\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg\n  namespace: dev\n"))
+		parsed, err := Parse([]byte("NAME: p\nNAMESPACE: prod\nMANIFEST:\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg\n  namespace: dev\n"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -305,7 +305,7 @@ func TestResolveRenderNamespace(t *testing.T) {
 
 	t.Run("helm get all NAMESPACE header", func(t *testing.T) {
 		t.Parallel()
-		parsed, err := ParseInput([]byte("NAME: p\nNAMESPACE: prod\nMANIFEST:\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg\n"))
+		parsed, err := Parse([]byte("NAME: p\nNAMESPACE: prod\nMANIFEST:\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg\n"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -317,7 +317,7 @@ func TestResolveRenderNamespace(t *testing.T) {
 
 	t.Run("release-namespace annotation beats resource namespace", func(t *testing.T) {
 		t.Parallel()
-		parsed, err := ParseInput([]byte(`apiVersion: v1
+		parsed, err := Parse([]byte(`apiVersion: v1
 kind: ConfigMap
 metadata:
   name: cfg1
@@ -336,7 +336,7 @@ metadata:
 
 	t.Run("unambiguous resource metadata.namespace", func(t *testing.T) {
 		t.Parallel()
-		parsed, err := ParseInput([]byte(`apiVersion: v1
+		parsed, err := Parse([]byte(`apiVersion: v1
 kind: ConfigMap
 metadata:
   name: cfg1
@@ -358,7 +358,7 @@ metadata:
 
 	t.Run("defaults to default when absent or ambiguous", func(t *testing.T) {
 		t.Parallel()
-		parsed, err := ParseInput([]byte(`apiVersion: v1
+		parsed, err := Parse([]byte(`apiVersion: v1
 kind: ConfigMap
 metadata:
   name: cfg1
@@ -381,7 +381,7 @@ metadata:
 
 	t.Run("rejects non-string metadata.namespace", func(t *testing.T) {
 		t.Parallel()
-		parsed, err := ParseInput([]byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg\n  namespace: 123\n"))
+		parsed, err := Parse([]byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg\n  namespace: 123\n"))
 		if err != nil {
 			t.Fatal(err)
 		}

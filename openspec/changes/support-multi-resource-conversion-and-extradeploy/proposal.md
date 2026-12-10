@@ -33,14 +33,15 @@
 - Add render-verified per-resource `extraDeploy` fallback for unsupported kinds/CRDs, resources containing fields absent from NXS `3.2.5`, or resources that fail native render verification, with Helm `tpl` escaping (`{{` -> `{{ "{{" }}`) and portable namespace handling.
 
 ### Scope
-- **Input & CLI (`cmd/helmorph`, `internal/helmorph/input.go`)**:
+- **Input & CLI (`cmd/helmorph`, `internal/cli`, `internal/input`)**:
+  - Keep `cmd/helmorph/main.go` as a thin entrypoint delegating to `internal/cli`.
   - Allow 0 or 1 positional argument on `helmorph convert` (`stdin` when omitted or `-`).
   - **BREAKING:** Change `helmorph verify` to take `<values.yaml>` as a required positional argument (removing `--values`) and make `--reference` optional (reading from `stdin` when omitted or `-`, rejecting TTY when omitted).
-  - Auto-detect `helm get all` output and extract `NAME`, optional `NAMESPACE`, `HOOKS`, and `MANIFEST` into a normalized multi-document resource stream.
+  - Auto-detect `helm get all` output in `internal/input` and extract `NAME`, optional `NAMESPACE`, `HOOKS`, and `MANIFEST` into a decoded Kubernetes resource stream.
   - Make `--release-name` optional (inferred when unambiguous, reported on `stderr`) and add optional `--namespace` (internal render context only; omitted from generated `values.yaml`).
-- **Normalization & Multi-Resource Verification (`internal/helmorph/normalize.go`, `verify.go`)**:
-  - Replace single-Deployment decoding and comparison with multi-resource identity-indexed comparison (`(apiVersion, kind, namespace, name)`).
-  - Apply shared normalization in both `convert` and `verify`: strip cluster runtime fields (`status`, `uid`, `resourceVersion`, `generation`, `creationTimestamp`, `managedFields`, `selfLink`, `kubectl`/`helm` runtime annotations), ignore NXS-forced standard labels (`app.kubernetes.io/name`, `app.kubernetes.io/instance`, `helm.sh/chart`, `app.kubernetes.io/managed-by`, `app.kubernetes.io/version`) on resource and pod-template metadata (never on selectors), and normalize empty collections and NXS-unavoidable K8s defaults (`progressDeadlineSeconds: 600`, `imagePullPolicy: IfNotPresent`, `Service` port `protocol: TCP`, `Ingress` `pathType: Prefix`, release-scoped `metadata.namespace`).
+- **Normalization & Multi-Resource Verification (`internal/manifest`, `internal/helmorph/verify.go`)**:
+  - Replace single-Deployment verification with multi-resource identity-indexed comparison (`(apiVersion, kind, namespace, name)`) in `internal/manifest`.
+  - Apply shared normalization (`internal/manifest/normalize.go`) in both `convert` and `verify`: strip cluster runtime fields (`status`, `uid`, `resourceVersion`, `generation`, `creationTimestamp`, `managedFields`, `selfLink`, `kubectl`/`helm` runtime annotations), ignore NXS-forced standard labels (`app.kubernetes.io/name`, `app.kubernetes.io/instance`, `helm.sh/chart`, `app.kubernetes.io/managed-by`, `app.kubernetes.io/version`) on resource and pod-template metadata (never on selectors), and normalize empty collections and NXS-unavoidable K8s defaults (`progressDeadlineSeconds: 600`, `imagePullPolicy: IfNotPresent`, `Service` port `protocol: TCP`, `Ingress` `pathType: Prefix`, release-scoped `metadata.namespace`).
 - **Expanded CUE Mapping & Fallbacks (`internal/mapping/`)**:
   - Keep 100% of CUE execution and NXS chart knowledge inside `internal/mapping`.
   - Add reusable `#PodSpec` / `#Container` rules and full NXS `3.2.5` native rules for all supported resource kinds, plus base-values additive field subtraction and `releasePrefix: "-"` fallback.
@@ -112,8 +113,11 @@
 - Legacy single-file invocations (`helmorph convert --release-name prototype deployment.yaml`) remain supported.
 
 ### Systems and Components
-- `cmd/helmorph/main.go`, `cmd/helmorph/main_test.go`
-- `internal/helmorph/`: new `input.go`, `normalize.go`; updated `convert.go`, `verify.go`, `values.go`, `render.go` and tests
+- `cmd/helmorph/`: thin `main.go` entrypoint + binary E2E test (`main_test.go`)
+- `internal/cli/`: Cobra CLI commands (`root.go`, `convert.go`, `verify.go`, `cli_test.go`)
+- `internal/input/`: `helm get all` + YAML input parsing and release name / render namespace resolution (`input.go`, `input_test.go`)
+- `internal/manifest/`: Kubernetes manifest decoding, shared normalization, and multi-resource diff/verification (`decode.go`, `normalize.go`, `diff.go`, unit tests)
+- `internal/helmorph/`: pipeline orchestration (`convert.go`, `verify.go`, `values.go`, `render.go` and tests)
 - `internal/mapping/`: updated `mapper.go`, `mapper_test.go`; expanded `rules/*.cue` (`context.cue`, `pod.cue`, `workloads.cue`, `networking.cue`, `config.cue`, `observability.cue`, `rbac.cue`, `storage.cue`, `disable.cue`, `extradeploy.cue`)
 - `testdata/` and `docs/`
 

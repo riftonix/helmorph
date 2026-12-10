@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/riftonix/helmorph/internal/helmorph"
+	"github.com/riftonix/helmorph/internal/manifest"
 	"github.com/riftonix/helmorph/internal/ocichart"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/yaml"
@@ -92,11 +93,11 @@ func assertVerifiedValues(t *testing.T, inputPath string, values []byte) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rendered, err := helmorph.DecodeResources(renderedYAML)
+	rendered, err := manifest.Decode(renderedYAML)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := helmorph.Verify(input, rendered); err != nil {
+	if err := manifest.Verify(input, rendered); err != nil {
 		t.Fatalf("CLI emitted unverified values: %v", err)
 	}
 }

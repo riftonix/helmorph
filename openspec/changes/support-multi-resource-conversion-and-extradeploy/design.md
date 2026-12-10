@@ -96,44 +96,48 @@ helmorph verify values.yaml \
 ## Architecture and Component Boundaries
 
 ```text
-CLI (cmd/helmorph/main.go)
+Entrypoint (cmd/helmorph/main.go) -> CLI (internal/cli/)
   reads [file | - | stdin] and --base-values files
   passes raw input bytes + optional --release-name / --namespace
         |
         v
-internal/helmorph/input.go
+internal/input (no Helm render, no CUE, no OCI)
   1. Auto-detect `helm get all` vs plain multi-doc YAML
   2. Extract NAME / NAMESPACE (if helm get all) + combined HOOKS & MANIFEST YAML
-  3. DecodeResources -> []*unstructured.Unstructured
+  3. manifest.Decode -> []*unstructured.Unstructured
   4. Resolve effective releaseName & renderNamespace (with precedence rules)
         |
         v
-internal/helmorph/normalize.go
-  5. Normalize resources for comparison (strip runtime fields, NXS-forced metadata
+internal/manifest (pure Kubernetes manifests: no Helm, no CUE, no OCI)
+  5. decode.go: Decode, Identity, ValidateNamespace
+  6. normalize.go: NormalizeResource (strip runtime fields, NXS-forced metadata
      labels, empty collections, K8s/NXS defaults, release-scoped namespace;
      preserve selectors strictly)
+  7. diff.go: VerifySet(inputs, rendered, renderNamespace) -> structured mismatches
         |
         v
-internal/helmorph/convert.go  <===>  internal/mapping (CUE + NXS 3.2.5 rules)
-  6. Parse & merge --base-values -> mergedBase
-  7. Render baseline/probe if needed to discover additive base contributions
-  8. Loop (bounded):
+internal/helmorph (pipeline orchestrator)  <===>  internal/mapping (CUE + NXS 3.2.5)
+  8. Parse & merge --base-values -> mergedBase
+  9. Render baseline/probe if needed to discover additive base contributions
+ 10. Loop (bounded):
        a. mapping.MapResources(resources, MapOptions{
             ReleaseName, RenderNamespace, Base, BaseAdditive,
             ForceExtraDeploy, AllowUnprefixedFallback,
           }) -> MapResult{Overlay, Decisions}
        b. Render(loaded, mergeValueMaps(mergedBase, overlay), releaseName, renderNamespace)
-       c. VerifySet(normalizedInput, normalizedRendered) -> per-resource diffs
+       c. manifest.VerifySet(inputs, rendered, renderNamespace) -> per-resource diffs
        d. If any natively mapped resource fails verification (or unexpected
           side-effect resource cannot be reconciled), add its identity to
           ForceExtraDeploy (recording reason) and re-run mapping.
-  9. When --base-values present: transactionally pruneOverlay against VerifySet
- 10. Final VerifySet check -> emit overlay YAML to stdout, concise diagnostics to stderr
+ 11. When --base-values present: transactionally pruneOverlay against manifest.VerifySet
+ 12. Final manifest.VerifySet check -> emit overlay YAML to stdout, concise diagnostics to stderr
 ```
 
 ### Component Responsibilities
 
-1. **`cmd/helmorph/main.go`**:
+1. **`cmd/helmorph/main.go` & `internal/cli/` (`root.go`, `convert.go`, `verify.go`)**:
+   - `cmd/helmorph/main.go` stays a thin entrypoint (`signal.NotifyContext` + `os.Exit(cli.Run(...))`).
+   - `internal/cli` owns Cobra commands, flags, `stdin`/TTY handling, and stream wiring:
    - `convert [flags] [manifest]`: `Args: cobra.MaximumNArgs(1)`. If 0 args or `args[0] == "-"`, read from `cmd.InOrStdin()` (error if `stdin` is a TTY when 0 args are passed).
    - `verify [flags] <values.yaml>`: `Args: cobra.ExactArgs(1)` taking the values YAML file positionally (removing `--values`). `--reference` is **optional** (accepts a file path or `-`); when omitted, reads reference manifests from `cmd.InOrStdin()` (failing if `stdin` is a TTY).
    - Shared flags (`addChartFlags`):
@@ -145,8 +149,8 @@ internal/helmorph/convert.go  <===>  internal/mapping (CUE + NXS 3.2.5 rules)
      - `--strict` (optional bool, default `false`): disables `extraDeploy` fallback so unsupported kinds/fields fail instead of falling back (useful for testing CUE rule coverage).
    - Diagnostics (inferred release name, `extraDeploy` fallbacks with reasons) are written to `cmd.ErrOrStderr()` so `stdout` always contains pure YAML (or stays empty for `verify`).
 
-2. **`internal/helmorph/input.go` (new)**:
-   - **`ParseInput(raw []byte) (*ParsedInput, error)`**:
+2. **`internal/input/` (`input.go`, `input_test.go`)**:
+   - **`Parse(raw []byte) (*Parsed, error)`**:
      - Detects `helm get all` format before YAML decoding:
        - Trim leading blank lines/UTF-8 BOM.
        - Matches `helm get all` when the document begins with `NAME: <non-empty>` followed by standard Helm header lines (`LAST DEPLOYED:`, `NAMESPACE:`, `STATUS:`, `REVISION:`, `CHART:`, `VERSION:`, `APP_VERSION:`, `DESCRIPTION:`, `TEST SUITE:`) and contains at least one top-level section header `MANIFEST:` or `HOOKS:` at column 0.
@@ -155,24 +159,26 @@ internal/helmorph/convert.go  <===>  internal/mapping (CUE + NXS 3.2.5 rules)
          - `ReleaseName` from `NAME:`
          - `Namespace` from `NAMESPACE:`
          - Concatenated YAML documents from `HOOKS:` and `MANIFEST:` (separated by `\n---\n`).
-     - Otherwise treats `raw` as plain multi-document YAML (`DecodeResources`).
+     - Otherwise treats `raw` as plain multi-document YAML (`manifest.Decode`).
      - Rejects empty resource sets (`input contains no resources`).
-   - **`ResolveReleaseName(explicit string, parsed *ParsedInput) (name string, inferred bool, err error)`**:
+   - **`ResolveReleaseName(explicit string, parsed *Parsed) (name string, inferred bool, err error)`**:
      1. `explicit != ""` -> `(explicit, false, nil)`
      2. `parsed.ReleaseName != ""` (from `helm get all` `NAME:`) -> `(parsed.ReleaseName, true, nil)`
      3. Collect distinct non-empty `metadata.annotations["meta.helm.sh/release-name"]` across all resources -> if exactly 1 unique value, return `(val, true, nil)`; if >1, return ambiguity error.
      4. Collect distinct non-empty `metadata.labels["app.kubernetes.io/instance"]` across all resources -> if exactly 1 unique value, return `(val, true, nil)`; if >1, return ambiguity error.
      5. Otherwise return error explaining that `--release-name` could not be inferred and must be provided explicitly.
-   - **`ResolveRenderNamespace(explicit string, parsed *ParsedInput) (string, error)`**:
+   - **`ResolveRenderNamespace(explicit string, parsed *Parsed) (string, error)`**:
      1. `explicit != ""` -> `explicit`
      2. `parsed.Namespace != ""` (from `helm get all` `NAMESPACE:`) -> `parsed.Namespace`
      3. Distinct non-empty `metadata.annotations["meta.helm.sh/release-namespace"]` across resources (if exactly 1 unique value) -> that value
      4. Distinct non-empty `metadata.namespace` across namespaced resources (if exactly 1 unique value) -> that value
      5. Fallback: `"default"` (used solely for Helm's `ReleaseOptions.Namespace`; never emitted into native `values.yaml`).
 
-3. **`internal/helmorph/normalize.go` (new)**:
-   - Shared by **both** `convert` and `verify` (single source of truth).
-   - **`NormalizeResource(src *unstructured.Unstructured, renderNamespace string) *unstructured.Unstructured`**:
+3. **`internal/manifest/` (`decode.go`, `normalize.go`, `diff.go`)**:
+   - Pure Kubernetes manifest package with zero Helm, CUE, or OCI dependencies (fast unit tests, shared by `internal/input` and `internal/helmorph`).
+   - **`decode.go`**: `Decode(data []byte)`, `Identity(resource)`, `ValidateNamespace(resource)`.
+   - **`normalize.go`** (shared by both `convert` and `verify`):
+     **`NormalizeResource(src *unstructured.Unstructured, renderNamespace string) *unstructured.Unstructured`**:
      Returns a deep-copied normalized resource:
      - **Cluster/runtime fields stripped**:
        - Top-level `status`
@@ -200,18 +206,21 @@ internal/helmorph/convert.go  <===>  internal/mapping (CUE + NXS 3.2.5 rules)
        - `networking.k8s.io/v1 Ingress`: remove `spec.rules[*].http.paths[*].pathType` when equal to `"Prefix"`.
        - `batch/v1 Job` (hook or job): remove `spec.template.metadata.name` when equal to `metadata.name` (NXS `helm-hooks.yml` sets `template.metadata.name: {{ $fullName }}`).
        - `v1 ConfigMap` / `v1 Secret`: normalize empty `data: {}` / `binaryData: {}`.
-   - **Numeric type normalization**: ensure YAML/JSON integer representations (`int`, `int64`, `float64` whole numbers where unstructured YAML decodes `int64`) compare consistently without false type mismatches.
-
-4. **`internal/helmorph/verify.go`**:
-   - **`VerifySet(inputs, rendered []*unstructured.Unstructured, renderNamespace string) *VerifyReport`**:
+     - **Numeric type normalization**: ensure YAML/JSON integer representations (`int`, `int64`, `float64` whole numbers where unstructured YAML decodes `int64`) compare consistently without false type mismatches.
+   - **`diff.go`**:
+     **`VerifySet(inputs, rendered []*unstructured.Unstructured, renderNamespace string) *VerifyReport`**:
      - Normalizes both slices via `NormalizeResource(..., renderNamespace)`.
      - Indexes by `ResourceIdentity` (`(apiVersion, kind, normalizedNamespace, name)`).
      - Detects:
        - Duplicate identities in rendered set
        - Missing resources (present in input, absent in rendered)
        - Unexpected resources (present in rendered, absent in input)
-       - Per-resource field diffs using `cmp.Equal` + `diffReporter`, returning a structured list of `ResourceMismatch{Identity, Kind, Reason}` so `convert` knows **exactly which resources** failed verification and why!
+       - Per-resource field diffs using `cmp.Equal` + `diffReporter`, returning a structured list of `ResourceMismatch{Identity, Kind, Reason}` so `internal/helmorph` knows **exactly which resources** failed verification and why!
      - Formats a concise human-readable error for CLI `stderr` when `len(Mismatches) > 0`.
+
+4. **`internal/helmorph/` (`convert.go`, `verify.go`, `render.go`, `values.go`)**:
+   - Pipeline orchestrator tying together `ocichart`, `input`, `manifest`, `mapping`, Helm v4 rendering (`render.go`), and layered values merging/pruning (`values.go`).
+   - Zero `cuelang.org/go` imports and zero hardcoded NXS chart keys.
 
 5. **`internal/mapping/` (CUE rules + NXS 3.2.5 logic)**:
    All NXS keys and rules stay isolated inside `internal/mapping`:

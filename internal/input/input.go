@@ -1,4 +1,4 @@
-package helmorph
+package input
 
 import (
 	"bytes"
@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/riftonix/helmorph/internal/manifest"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
@@ -17,30 +18,30 @@ const (
 	appInstanceLabel               = "app.kubernetes.io/instance"
 )
 
-// ParsedInput holds Kubernetes resources and optional Helm release metadata
+// Parsed holds Kubernetes resources and optional Helm release metadata
 // extracted from either a `helm get all` dump or plain multi-document YAML.
-type ParsedInput struct {
+type Parsed struct {
 	IsHelmGetAll bool
 	ReleaseName  string
 	Namespace    string
 	Resources    []*unstructured.Unstructured
 }
 
-// ParseInput detects whether raw is a `helm get all` dump or plain YAML,
+// Parse detects whether raw is a `helm get all` dump or plain YAML,
 // extracts any release metadata, and decodes all Kubernetes resources.
-func ParseInput(raw []byte) (*ParsedInput, error) {
+func Parse(raw []byte) (*Parsed, error) {
 	normalized := normalizeLineEndings(raw)
 	if looksLikeHelmGetAll(normalized) {
 		return parseHelmGetAll(normalized)
 	}
-	resources, err := DecodeResources(normalized)
+	resources, err := manifest.Decode(normalized)
 	if err != nil {
 		return nil, fmt.Errorf("read input: %w", err)
 	}
 	if len(resources) == 0 {
 		return nil, errors.New("input contains no resources")
 	}
-	return &ParsedInput{
+	return &Parsed{
 		Resources: resources,
 	}, nil
 }
@@ -100,7 +101,7 @@ func isHelmIgnoredSection(line string) bool {
 		isHelmSectionHeading(line, "NOTES:")
 }
 
-func parseHelmGetAll(raw []byte) (*ParsedInput, error) {
+func parseHelmGetAll(raw []byte) (*Parsed, error) {
 	type section int
 	const (
 		sectionHeader section = iota
@@ -110,7 +111,7 @@ func parseHelmGetAll(raw []byte) (*ParsedInput, error) {
 	)
 
 	var (
-		parsed      = &ParsedInput{IsHelmGetAll: true}
+		parsed      = &Parsed{IsHelmGetAll: true}
 		cur         = sectionHeader
 		hooksBuf    strings.Builder
 		manifestBuf strings.Builder
@@ -157,15 +158,15 @@ func parseHelmGetAll(raw []byte) (*ParsedInput, error) {
 		combined.WriteString(hooks)
 		combined.WriteByte('\n')
 	}
-	if manifest := strings.TrimSpace(manifestBuf.String()); manifest != "" {
+	if m := strings.TrimSpace(manifestBuf.String()); m != "" {
 		if combined.Len() > 0 {
 			combined.WriteString("---\n")
 		}
-		combined.WriteString(manifest)
+		combined.WriteString(m)
 		combined.WriteByte('\n')
 	}
 
-	resources, err := DecodeResources(combined.Bytes())
+	resources, err := manifest.Decode(combined.Bytes())
 	if err != nil {
 		return nil, fmt.Errorf("read helm get all input: %w", err)
 	}
@@ -180,7 +181,7 @@ func parseHelmGetAll(raw []byte) (*ParsedInput, error) {
 // precedence: explicit flag -> `helm get all` NAME header -> unambiguous
 // `meta.helm.sh/release-name` annotation -> unambiguous
 // `app.kubernetes.io/instance` label.
-func ResolveReleaseName(explicit string, parsed *ParsedInput) (string, bool, error) {
+func ResolveReleaseName(explicit string, parsed *Parsed) (string, bool, error) {
 	if explicit != "" {
 		return explicit, false, nil
 	}
@@ -214,10 +215,10 @@ func ResolveReleaseName(explicit string, parsed *ParsedInput) (string, bool, err
 // explicit flag -> `helm get all` NAMESPACE header -> unambiguous
 // `meta.helm.sh/release-namespace` annotation -> unambiguous resource
 // `metadata.namespace` -> `default`.
-func ResolveRenderNamespace(explicit string, parsed *ParsedInput) (string, error) {
+func ResolveRenderNamespace(explicit string, parsed *Parsed) (string, error) {
 	if parsed != nil {
 		for _, resource := range parsed.Resources {
-			if err := validateNamespaceField(resource); err != nil {
+			if err := manifest.ValidateNamespace(resource); err != nil {
 				return "", err
 			}
 		}
@@ -238,19 +239,6 @@ func ResolveRenderNamespace(explicit string, parsed *ParsedInput) (string, error
 		return values[0], nil
 	}
 	return metav1.NamespaceDefault, nil
-}
-
-func validateNamespaceField(resource *unstructured.Unstructured) error {
-	rawNamespace, _, err := unstructured.NestedFieldNoCopy(resource.Object, "metadata", "namespace")
-	if err != nil {
-		return fmt.Errorf("read metadata.namespace: %w", err)
-	}
-	if rawNamespace != nil {
-		if _, ok := rawNamespace.(string); !ok {
-			return fmt.Errorf("metadata.namespace must be a string, got %T", rawNamespace)
-		}
-	}
-	return nil
 }
 
 func collectAnnotationValues(resources []*unstructured.Unstructured, key string) []string {
