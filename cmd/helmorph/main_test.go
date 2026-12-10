@@ -97,7 +97,7 @@ func assertVerifiedValues(t *testing.T, inputPath string, values []byte) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := manifest.Verify(input, rendered); err != nil {
+	if err := manifest.VerifySet([]*unstructured.Unstructured{input}, rendered, "default").Err(); err != nil {
 		t.Fatalf("CLI emitted unverified values: %v", err)
 	}
 }

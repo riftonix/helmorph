@@ -64,7 +64,7 @@ func TestRenderBaseline(t *testing.T) {
 	if len(rendered) != 1 {
 		t.Fatalf("expected exactly one rendered resource, got %d", len(rendered))
 	}
-	if err := manifest.Verify(readBaseline(t), rendered); err != nil {
+	if err := manifest.VerifySet([]*unstructured.Unstructured{readBaseline(t)}, rendered, testNamespace).Err(); err != nil {
 		t.Fatalf("hand-written values do not reproduce baseline: %v", err)
 	}
 
