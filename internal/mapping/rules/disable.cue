@@ -4,6 +4,7 @@ import "list"
 
 // Standard NXS map sections where helpers.resources.isEnabled honors `disabled: true`.
 #disableableSections: [
+	"deployments",
 	"daemonSets",
 	"statefulSets",
 	"pods",
@@ -23,9 +24,8 @@ import "list"
 	"pvcs",
 ]
 
-// NXS resource sections that do not use `disabled: true` and are suppressed per entry with null.
+// NXS resource sections suppressed per entry with null.
 #nullableEntrySections: [
-	"extraDeploy",
 	"imagePullSecrets",
 ]
 
@@ -45,42 +45,61 @@ import "list"
 	][0]
 }
 
-output: {
-	// Disable extraneous deployments present in base.
-	for section, entries in context.base if section == "deployments" && entries != null {
-		for k, v in entries if k != #targetDeploymentKey && v != null && !(#isDisabled & {#entry: v}).result {
-			deployments: "\(k)": disabled: true
-		}
-	}
+// #DisableBase computes overlay disablement entries for resources defined in #base
+// that are not present in #mappedKeys.
+#DisableBase: {
+	base: {...}
+	// mappedKeys maps section -> resourceKey -> true for resources being emitted natively.
+	mappedKeys: [string]: [string]: bool
+	// When filterExtraDeploy is true, only keys listed in activeExtraDeploy are nullified.
+	// When false, all non-null base extraDeploy entries are nullified.
+	filterExtraDeploy:  bool | *false
+	activeExtraDeploy: [string]: bool
 
-	// Disable extraneous resources in all other standard NXS map sections.
-	// If a section is a YAML string (allowed by schema for jobs/cronJobs/hooks/networkPolicies/serviceAccount),
-	// nullify the section when non-empty.
-	for section, entries in context.base if list.Contains(#disableableSections, section) && entries != null {
-		if (entries & {...}) != _|_ {
-			for k, v in entries if v != null && !(#isDisabled & {#entry: v}).result {
-				"\(section)": "\(k)": disabled: true
+	output: {
+		for section, entries in base if list.Contains(#disableableSections, section) && entries != null {
+			let _mappedSection = [for mk, mv in mappedKeys if mk == section {mv}, {}][0]
+			if (entries & {...}) != _|_ {
+				for k, v in entries if v != null && !(#isDisabled & {#entry: v}).result {
+					let _isMapped = [for mk, mv in _mappedSection if mk == k && mv == true {true}, false][0]
+					if !_isMapped {
+						"\(section)": "\(k)": disabled: true
+					}
+				}
+			}
+			if (entries & string) != _|_ && entries != "" {
+				"\(section)": null
 			}
 		}
-		if (entries & string) != _|_ && entries != "" {
-			"\(section)": null
-		}
-	}
 
-	// Nullify extraneous entries in non-disabled map sections.
-	for section, entries in context.base if list.Contains(#nullableEntrySections, section) && entries != null {
-		for k, v in entries if v != null {
-			"\(section)": "\(k)": null
+		for section, entries in base if list.Contains(#nullableEntrySections, section) && entries != null {
+			for k, v in entries if v != null {
+				"\(section)": "\(k)": null
+			}
 		}
-	}
 
-	// Nullify non-empty shared env/secret-env sections that generate ConfigMaps/Secrets.
-	for section, entries in context.base if list.Contains(#nullableTopSections, section) && entries != null {
-		if (entries & string) != _|_ && entries != "" {
-			"\(section)": null
+		for section, entries in base if section == "extraDeploy" && entries != null {
+			let _mappedExtra = [for mk, mv in mappedKeys if mk == "extraDeploy" {mv}, {}][0]
+			for k, v in entries if v != null {
+				let _isMapped = [for mk, mv in _mappedExtra if mk == k && mv == true {true}, false][0]
+				let _isActive = [
+					if !filterExtraDeploy {true},
+					for ak, av in activeExtraDeploy if ak == k && av == true {true},
+					false,
+				][0]
+				if !_isMapped && _isActive {
+					extraDeploy: "\(k)": null
+				}
+			}
 		}
-		if (entries & {...}) != _|_ && len(entries) > 0 {
-			"\(section)": null
+
+		for section, entries in base if list.Contains(#nullableTopSections, section) && entries != null {
+			if (entries & string) != _|_ && entries != "" {
+				"\(section)": null
+			}
+			if (entries & {...}) != _|_ && len(entries) > 0 {
+				"\(section)": null
+			}
 		}
 	}
 }

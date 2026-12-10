@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/riftonix/helmorph/internal/manifest"
+	"github.com/riftonix/helmorph/internal/mapping"
 	"github.com/riftonix/helmorph/internal/ocichart"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/yaml"
@@ -79,9 +80,11 @@ func TestConvertRejectsUnsupportedDeploymentShape(t *testing.T) {
 		mutate func(*unstructured.Unstructured)
 	}{
 		{
-			name: "missing replicas",
+			name: "hostNetwork unsupported field",
 			mutate: func(u *unstructured.Unstructured) {
-				unstructured.RemoveNestedField(u.Object, "spec", "replicas")
+				if err := unstructured.SetNestedField(u.Object, true, "spec", "template", "spec", "hostNetwork"); err != nil {
+					t.Fatal(err)
+				}
 			},
 		},
 		{
@@ -196,7 +199,7 @@ func TestConvertNormalizesDefaultProgressDeadlineAndRejectsNonDefault(t *testing
 		}
 	})
 
-	t.Run("non-default progressDeadlineSeconds still reports mismatch", func(t *testing.T) {
+	t.Run("non-default progressDeadlineSeconds is mapped natively", func(t *testing.T) {
 		t.Parallel()
 		variant := readBaseline(t).DeepCopy()
 		if err := unstructured.SetNestedField(variant.Object, int64(300), "spec", "progressDeadlineSeconds"); err != nil {
@@ -206,12 +209,15 @@ func TestConvertNormalizesDefaultProgressDeadlineAndRejectsNonDefault(t *testing
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = Convert(context.Background(), ocichart.DefaultLoader(), ConvertOptions{
+		out, err := Convert(context.Background(), ocichart.DefaultLoader(), ConvertOptions{
 			Manifest:    variantYAML,
 			ReleaseName: testReleaseName,
 		})
-		if err == nil || !strings.Contains(err.Error(), "spec.progressDeadlineSeconds") {
-			t.Fatalf("expected spec.progressDeadlineSeconds mismatch, got %v", err)
+		if err != nil {
+			t.Fatalf("expected non-default progressDeadlineSeconds to map natively, got %v", err)
+		}
+		if !strings.Contains(string(out), "progressDeadlineSeconds: 300") {
+			t.Fatalf("expected progressDeadlineSeconds: 300 in output:\n%s", out)
 		}
 	})
 }
@@ -246,8 +252,8 @@ func TestVerifyValuesAcceptsMultipleContainers(t *testing.T) {
 	if _, err := Convert(ctx, loader, ConvertOptions{
 		Manifest:    reference,
 		ReleaseName: testReleaseName,
-	}); err == nil {
-		t.Fatal("expected Convert to reject multiple containers")
+	}); err != nil {
+		t.Fatalf("expected Convert to support multiple containers, got %v", err)
 	}
 	if err := VerifyValues(ctx, loader, VerifyOptions{
 		Values:      values,
@@ -365,6 +371,152 @@ Deployed!
 		Reference: driftedSelector,
 	}); err == nil || !strings.Contains(err.Error(), "spec.selector.matchLabels.app.kubernetes.io/name") {
 		t.Fatalf("expected selector mismatch error, got %v", err)
+	}
+}
+
+func TestMapResourcesRoundTripWithNXSChart325(t *testing.T) {
+	t.Parallel()
+
+	loaded := loadTestChart(t)
+	rawYAML := []byte(`apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prototype-web
+  namespace: prod
+  labels:
+    app: prototype
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: prototype
+  template:
+    metadata:
+      labels:
+        app: prototype
+    spec:
+      containers:
+        - name: web
+          image: nginx:1.27.5
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: MODE
+              value: prod
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+        - name: alpha-sidecar
+          image: busybox:1.36
+          command: ["sh", "-c", "sleep infinity"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prototype-web
+  namespace: prod
+spec:
+  selector:
+    app: prototype
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: prototype-web
+  namespace: prod
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-body-size: 32m
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: prototype.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: prototype-web
+                port:
+                  number: 80
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: prototype-migrate
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "0"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: migrate
+          image: busybox:1.36
+          command: ["sh", "-ec", "echo ok"]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prototype-cfg
+  namespace: prod
+data:
+  LOG_LEVEL: info
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: prototype-creds
+  namespace: prod
+type: Opaque
+data:
+  token: c2VjcmV0
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: prototype-route
+  namespace: prod
+  annotations:
+    expr: "{{ $labels.app }}"
+spec:
+  hostnames:
+    - prototype.example.com
+`)
+
+	resources, err := manifest.Decode(rawYAML)
+	if err != nil {
+		t.Fatalf("decode fixture: %v", err)
+	}
+
+	mapped, err := mapping.MapResources(resources, mapping.MapOptions{
+		ReleaseName:     "prototype",
+		RenderNamespace: "prod",
+	})
+	if err != nil {
+		t.Fatalf("MapResources failed: %v", err)
+	}
+
+	renderedYAML, err := renderMap(loaded, mapped.Overlay, "prototype", "prod")
+	if err != nil {
+		t.Fatalf("renderMap against NXS 3.2.5 failed: %v\noverlay: %#v", err, mapped.Overlay)
+	}
+	rendered, err := manifest.Decode(renderedYAML)
+	if err != nil {
+		t.Fatalf("decode rendered YAML: %v", err)
+	}
+
+	report := manifest.VerifySet(resources, rendered, "prod")
+	if !report.OK() {
+		t.Fatalf("round-trip NXS 3.2.5 render mismatch: %v", report.Err())
 	}
 }
 
