@@ -3,6 +3,7 @@ package helmorph
 import (
 	"context"
 	"fmt"
+	"io"
 	"maps"
 	"strings"
 
@@ -19,7 +20,9 @@ type VerifyOptions struct {
 	Values      []byte
 	Reference   []byte
 	ReleaseName string
+	Namespace   string
 	BaseValues  [][]byte
+	Diagnostics io.Writer
 }
 
 // VerifyValues merges any base layers beneath the supplied values, renders the result,
@@ -29,7 +32,22 @@ func VerifyValues(ctx context.Context, loader *ocichart.Loader, opts VerifyOptio
 	if err != nil {
 		return err
 	}
-	reference, err := ReadSingleDeployment(opts.Reference)
+	parsed, err := ParseInput(opts.Reference)
+	if err != nil {
+		return fmt.Errorf("reference Deployment: %w", err)
+	}
+	releaseName, inferred, err := ResolveReleaseName(opts.ReleaseName, parsed)
+	if err != nil {
+		return err
+	}
+	if inferred && opts.Diagnostics != nil {
+		fmt.Fprintf(opts.Diagnostics, "helmorph: inferred --release-name=%s\n", releaseName)
+	}
+	renderNamespace, err := ResolveRenderNamespace(opts.Namespace, parsed)
+	if err != nil {
+		return err
+	}
+	reference, err := selectSingleDeployment(parsed.Resources)
 	if err != nil {
 		return fmt.Errorf("reference Deployment: %w", err)
 	}
@@ -42,20 +60,21 @@ func VerifyValues(ctx context.Context, loader *ocichart.Loader, opts VerifyOptio
 		return fmt.Errorf("parse values: %w", err)
 	}
 	merged := mergeValueMaps(append(baseLayers, valuesLayer)...)
-	return renderAndVerify(loaded, merged, reference, opts.ReleaseName)
+	return renderAndVerify(loaded, merged, reference, releaseName, renderNamespace)
 }
 
-func renderAndVerify(loaded *chart.Chart, values map[string]any, reference *unstructured.Unstructured, releaseName string) error {
-	rawNamespace, _, err := unstructured.NestedFieldNoCopy(reference.Object, "metadata", "namespace")
-	if err != nil {
-		return fmt.Errorf("read metadata.namespace: %w", err)
+func renderAndVerify(loaded *chart.Chart, values map[string]any, reference *unstructured.Unstructured, releaseName, renderNamespace string) error {
+	if err := validateNamespaceField(reference); err != nil {
+		return err
 	}
-	namespace, isString := rawNamespace.(string)
-	if rawNamespace != nil && !isString {
-		return fmt.Errorf("metadata.namespace must be a string, got %T", rawNamespace)
+	namespace := renderNamespace
+	if namespace == "" {
+		namespace = reference.GetNamespace()
 	}
 	if namespace == "" {
 		namespace = metav1.NamespaceDefault
+	}
+	if reference.GetNamespace() == "" {
 		reference = reference.DeepCopy()
 		reference.SetNamespace(namespace)
 	}

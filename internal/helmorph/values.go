@@ -99,31 +99,31 @@ func deepCopyValue(v any) any {
 //  2. mergedBase itself actually influences the removed key (it does not remain
 //     unchanged if the value is absent from mergedBase and only matched a chart
 //     default by coincidence).
-func pruneOverlay(loaded *chart.Chart, mergedBase, overlay map[string]any, target *unstructured.Unstructured, releaseName string) map[string]any {
-	if renderAndVerify(loaded, mergedBase, target, releaseName) == nil {
+func pruneOverlay(loaded *chart.Chart, mergedBase, overlay map[string]any, target *unstructured.Unstructured, releaseName, renderNamespace string) map[string]any {
+	if renderAndVerify(loaded, mergedBase, target, releaseName, renderNamespace) == nil {
 		return map[string]any{}
 	}
 	candidate := deepCopyMap(overlay)
 	verify := func() bool {
-		return renderAndVerify(loaded, mergeValueMaps(mergedBase, candidate), target, releaseName) == nil
+		return renderAndVerify(loaded, mergeValueMaps(mergedBase, candidate), target, releaseName, renderNamespace) == nil
 	}
-	pruneNode(candidate, candidate, loaded, mergedBase, target, releaseName, verify)
+	pruneNode(candidate, candidate, loaded, mergedBase, target, releaseName, renderNamespace, verify)
 	return candidate
 }
 
-func pruneNode(root, node map[string]any, loaded *chart.Chart, mergedBase map[string]any, target *unstructured.Unstructured, releaseName string, verify func() bool) {
+func pruneNode(root, node map[string]any, loaded *chart.Chart, mergedBase map[string]any, target *unstructured.Unstructured, releaseName, renderNamespace string, verify func() bool) {
 	for _, key := range slices.Sorted(maps.Keys(node)) {
 		val := node[key]
 		if child, isMap := val.(map[string]any); isMap && len(child) > 0 {
 			// Try removing the entire subtree first (for example, when base already
 			// defines the whole deployment or container entry).
 			delete(node, key)
-			if verify() && baseCoversRemoval(loaded, mergedBase, root, node, key, val, target, releaseName) {
+			if verify() && baseCoversRemoval(loaded, mergedBase, root, node, key, val, target, releaseName, renderNamespace) {
 				continue
 			}
 			node[key] = val
 
-			pruneNode(root, child, loaded, mergedBase, target, releaseName, verify)
+			pruneNode(root, child, loaded, mergedBase, target, releaseName, renderNamespace, verify)
 			if len(child) == 0 {
 				delete(node, key)
 				if !verify() {
@@ -134,7 +134,7 @@ func pruneNode(root, node map[string]any, loaded *chart.Chart, mergedBase map[st
 		}
 
 		delete(node, key)
-		if verify() && baseCoversRemoval(loaded, mergedBase, root, node, key, val, target, releaseName) {
+		if verify() && baseCoversRemoval(loaded, mergedBase, root, node, key, val, target, releaseName, renderNamespace) {
 			continue
 		}
 		node[key] = val
@@ -151,11 +151,14 @@ func pruneNode(root, node map[string]any, loaded *chart.Chart, mergedBase map[st
 //     defaultImage: "nginx"), removing key from mergedBase's own chart-default
 //     override breaks equivalence - detected by checking if mergedBase contains
 //     a scalar value equal to removedVal (or for subtrees, mergedBase is required).
-func baseCoversRemoval(loaded *chart.Chart, mergedBase, root, node map[string]any, key string, removedVal any, target *unstructured.Unstructured, releaseName string) bool {
+func baseCoversRemoval(loaded *chart.Chart, mergedBase, root, node map[string]any, key string, removedVal any, target *unstructured.Unstructured, releaseName, renderNamespace string) bool {
 	if len(mergedBase) == 0 {
 		return false
 	}
-	namespace := target.GetNamespace()
+	namespace := renderNamespace
+	if namespace == "" {
+		namespace = target.GetNamespace()
+	}
 	if namespace == "" {
 		namespace = "default"
 	}
