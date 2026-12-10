@@ -261,12 +261,462 @@ func TestMapDeploymentRejectsUnsupportedShape(t *testing.T) {
 		}
 	})
 
-	t.Run("missing replicas", func(t *testing.T) {
+	t.Run("hostNetwork unsupported field", func(t *testing.T) {
 		t.Parallel()
 		d := makeDeployment("prototype-web", 1, "app", "nginx:1.27.5")
-		unstructured.RemoveNestedField(d.Object, "spec", "replicas")
+		_ = unstructured.SetNestedField(d.Object, true, "spec", "template", "spec", "hostNetwork")
 		if _, err := MapDeployment(d, "prototype", nil); err == nil {
-			t.Fatal("expected error for missing replicas")
+			t.Fatal("expected error for hostNetwork")
 		}
 	})
+
+	t.Run("selector matchExpressions unsupported", func(t *testing.T) {
+		t.Parallel()
+		d := makeDeployment("prototype-web", 1, "app", "nginx:1.27.5")
+		_ = unstructured.SetNestedSlice(d.Object, []any{map[string]any{"key": "app", "operator": "Exists"}}, "spec", "selector", "matchExpressions")
+		if _, err := MapDeployment(d, "prototype", nil); err == nil {
+			t.Fatal("expected error for selector.matchExpressions")
+		}
+	})
+}
+
+func TestMapResourcesContainerOrderingAndFullPodSpec(t *testing.T) {
+	t.Parallel()
+
+	dep := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata": map[string]any{
+			"name":      "prototype-web",
+			"namespace": "prod",
+			"labels": map[string]any{
+				"helm.sh/chart": "legacy-1.0.0",
+				"app":           "web",
+			},
+			"annotations": map[string]any{"owner": "team-a"},
+		},
+		"spec": map[string]any{
+			"replicas":             int64(2),
+			"revisionHistoryLimit": int64(5),
+			"strategy":             map[string]any{"type": "Recreate"},
+			"selector": map[string]any{
+				"matchLabels": map[string]any{"app": "web"},
+			},
+			"template": map[string]any{
+				"metadata": map[string]any{
+					"labels":      map[string]any{"app": "web", "tier": "backend"},
+					"annotations": map[string]any{"prometheus.io/scrape": "true"},
+				},
+				"spec": map[string]any{
+					"serviceAccountName":            "custom-sa",
+					"automountServiceAccountToken":  false,
+					"priorityClassName":             "high",
+					"dnsPolicy":                     "ClusterFirst",
+					"terminationGracePeriodSeconds": int64(45),
+					"nodeSelector":                  map[string]any{"disk": "ssd"},
+					"tolerations":                   []any{map[string]any{"key": "gpu", "operator": "Exists"}},
+					"imagePullSecrets":              []any{map[string]any{"name": "regcred"}},
+					"initContainers": []any{
+						map[string]any{
+							"name":    "init-db",
+							"image":   "busybox:1.36",
+							"command": []any{"sh", "-c", "echo init"},
+						},
+					},
+					"containers": []any{
+						map[string]any{
+							"name":            "web",
+							"image":           "harbor.example.com/app/web:1.2.3",
+							"imagePullPolicy": "Always",
+							"ports":           []any{map[string]any{"name": "http", "containerPort": int64(8080)}},
+							"env":             []any{map[string]any{"name": "MODE", "value": "prod"}},
+							"resources": map[string]any{
+								"requests": map[string]any{"cpu": "100m", "memory": "128Mi"},
+							},
+							"livenessProbe": map[string]any{
+								"httpGet": map[string]any{"path": "/health", "port": int64(8080)},
+							},
+							"volumeMounts": []any{map[string]any{"name": "tmp", "mountPath": "/tmp"}},
+						},
+						map[string]any{
+							"name":  "alpha-sidecar",
+							"image": "envoyproxy/envoy:v1.31.0",
+						},
+					},
+					"volumes": []any{map[string]any{"name": "tmp", "emptyDir": map[string]any{}}},
+				},
+			},
+		},
+	}}
+
+	res, err := MapResources([]*unstructured.Unstructured{dep}, MapOptions{
+		ReleaseName:     "prototype",
+		RenderNamespace: "prod",
+	})
+	if err != nil {
+		t.Fatalf("MapResources failed: %v", err)
+	}
+
+	gen, ok := res.Overlay["generic"].(map[string]any)
+	if !ok || gen["useDefaultSelectorLabels"] != false {
+		t.Fatalf("expected generic.useDefaultSelectorLabels=false, got %#v", res.Overlay["generic"])
+	}
+	entry := res.Overlay["deployments"].(map[string]any)["web"].(map[string]any)
+	if entry["serviceAccountName"] != "custom-sa" || entry["priorityClassName"] != "high" {
+		t.Fatalf("missing pod fields: %#v", entry)
+	}
+	// Non-alphabetical order ("web", then "alpha-sidecar") must emit a slice preserving order.
+	containers, ok := entry["containers"].([]any)
+	if !ok || len(containers) != 2 {
+		t.Fatalf("expected containers slice preserving order, got %#v", entry["containers"])
+	}
+	if containers[0].(map[string]any)["name"] != "web" || containers[1].(map[string]any)["name"] != "alpha-sidecar" {
+		t.Fatalf("container order not preserved: %#v", containers)
+	}
+	// Single initContainer is emitted as an idiomatic map.
+	inits, ok := entry["initContainers"].(map[string]any)
+	if !ok || inits["init-db"] == nil {
+		t.Fatalf("expected initContainers map with init-db, got %#v", entry["initContainers"])
+	}
+}
+
+func TestMapResourcesUnprefixedFallbackAndExtraDeploy(t *testing.T) {
+	t.Parallel()
+
+	dep := makeDeployment("web", 2, "app", "nginx:1.27.5")
+	httpRoute := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "gateway.networking.k8s.io/v1",
+		"kind":       "HTTPRoute",
+		"metadata": map[string]any{
+			"name":        "web",
+			"namespace":   "prod",
+			"uid":         "strip-me",
+			"annotations": map[string]any{"expr": "{{ $labels.app }}"},
+		},
+		"spec": map[string]any{"hostnames": []any{"web.example.com"}},
+	}}
+	crossNS := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "monitoring.coreos.com/v1",
+		"kind":       "ServiceMonitor",
+		"metadata": map[string]any{
+			"name":      "web",
+			"namespace": "istio-system",
+		},
+		"spec": map[string]any{"endpoints": []any{map[string]any{"port": "metrics"}}},
+	}}
+	hostNetDep := makeDeployment("hostnet", 1, "app", "nginx:1.27.5")
+	hostNetDep.SetNamespace("prod")
+	_ = unstructured.SetNestedField(hostNetDep.Object, true, "spec", "template", "spec", "hostNetwork")
+
+	res, err := MapResources([]*unstructured.Unstructured{dep, httpRoute, crossNS, hostNetDep}, MapOptions{
+		ReleaseName:     "prototype",
+		RenderNamespace: "prod",
+		Base: map[string]any{
+			"extraDeploy": map[string]any{
+				"inactive-cond": "{{- if .Values.enabled }}...{{- end }}",
+			},
+		},
+		ActiveBaseExtraDeploy: map[string]bool{}, // none active
+	})
+	if err != nil {
+		t.Fatalf("MapResources failed: %v", err)
+	}
+
+	if res.Overlay["releasePrefix"] != "-" {
+		t.Fatalf("expected automatic releasePrefix fallback '-', got %#v", res.Overlay["releasePrefix"])
+	}
+	if _, ok := res.Overlay["deployments"].(map[string]any)["web"]; !ok {
+		t.Fatalf("expected deployments.web to map natively, got %#v", res.Overlay["deployments"])
+	}
+
+	extra := res.Overlay["extraDeploy"].(map[string]any)
+	if _, exists := extra["inactive-cond"]; exists {
+		t.Fatalf("inactive conditional base extraDeploy must not be nullified: %#v", extra)
+	}
+	routeObj := extra["httproute-web"].(map[string]any)
+	routeMeta := routeObj["metadata"].(map[string]any)
+	if _, hasNS := routeMeta["namespace"]; hasNS {
+		t.Fatalf("release-scoped extraDeploy namespace should be stripped: %#v", routeMeta)
+	}
+	if _, hasUID := routeMeta["uid"]; hasUID {
+		t.Fatalf("runtime uid should be stripped from extraDeploy: %#v", routeMeta)
+	}
+	gotExpr := routeMeta["annotations"].(map[string]any)["expr"].(string)
+	if gotExpr != `{{ "{{" }} $labels.app {{ "}}" }}` {
+		t.Fatalf("expected escaped template expression, got %q", gotExpr)
+	}
+
+	smObj := extra["servicemonitor-web-istio-system"].(map[string]any)
+	if smObj["metadata"].(map[string]any)["namespace"] != "istio-system" {
+		t.Fatalf("cross-namespace extraDeploy namespace must be preserved: %#v", smObj["metadata"])
+	}
+	if _, ok := extra["deployment-hostnet"]; !ok {
+		t.Fatalf("expected hostNetwork Deployment to fall back to extraDeploy: %#v", extra)
+	}
+}
+
+func TestMapResourcesAdditiveBaseSubtractionAndGeneralClear(t *testing.T) {
+	t.Parallel()
+
+	dep := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata": map[string]any{
+			"name":        "web",
+			"annotations": map[string]any{"deployed-by": "ci", "local-ann": "yes"},
+		},
+		"spec": map[string]any{
+			"replicas": int64(2),
+			"template": map[string]any{
+				"metadata": map[string]any{
+					"annotations": map[string]any{"checksum/paas-tracing": "abc"},
+				},
+				"spec": map[string]any{
+					"containers": []any{
+						map[string]any{
+							"name":  "app",
+							"image": "nginx:1.27.5",
+							"env": []any{
+								map[string]any{"name": "JMX_PASS", "value": "shared"},
+								map[string]any{"name": "APP_ENV", "value": "local"},
+							},
+							"envFrom": []any{
+								map[string]any{"configMapRef": map[string]any{"name": "shared-cm", "optional": true}},
+							},
+							"volumeMounts": []any{
+								map[string]any{"name": "jmx", "mountPath": "/jmx"},
+							},
+						},
+					},
+					"volumes": []any{
+						map[string]any{"name": "jmx", "emptyDir": map[string]any{}},
+					},
+				},
+			},
+		},
+	}}
+
+	hookJob := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "batch/v1",
+		"kind":       "Job",
+		"metadata": map[string]any{
+			"name": "migrate",
+			"annotations": map[string]any{
+				"helm.sh/hook":               "pre-install,pre-upgrade",
+				"helm.sh/hook-weight":        "0",
+				"helm.sh/hook-delete-policy": "before-hook-creation,hook-succeeded",
+			},
+		},
+		"spec": map[string]any{
+			"template": map[string]any{
+				"spec": map[string]any{
+					"containers": []any{
+						map[string]any{"name": "liquibase", "image": "liquibase:4.0"},
+					},
+				},
+			},
+		},
+	}}
+
+	sharedEnvFrom := []map[string]any{{"configMapRef": map[string]any{"name": "shared-cm", "optional": true}}}
+	res, err := MapResources([]*unstructured.Unstructured{dep, hookJob}, MapOptions{
+		ReleaseName: "prototype",
+		Base: map[string]any{
+			"releasePrefix": "-",
+			"hooksGeneral": map[string]any{
+				"envFrom": []any{map[string]any{"configMapRef": map[string]any{"name": "shared-cm", "optional": true}}},
+			},
+		},
+		BaseAdditive: map[string]WorkloadAdditive{
+			"deployments": {
+				Annotations:    map[string]string{"deployed-by": "ci"},
+				PodAnnotations: map[string]string{"checksum/paas-tracing": "abc"},
+				Env:            []map[string]any{{"name": "JMX_PASS", "value": "shared"}},
+				EnvFrom:        sharedEnvFrom,
+				Volumes:        []map[string]any{{"name": "jmx", "emptyDir": map[string]any{}}},
+				VolumeMounts:   []map[string]any{{"name": "jmx", "mountPath": "/jmx"}},
+			},
+			"hooks": {
+				EnvFrom: sharedEnvFrom,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("MapResources failed: %v", err)
+	}
+
+	web := res.Overlay["deployments"].(map[string]any)["web"].(map[string]any)
+	if !reflect.DeepEqual(web["annotations"], map[string]any{"local-ann": "yes"}) {
+		t.Fatalf("expected base annotations subtracted, got %#v", web["annotations"])
+	}
+	if _, hasPodAnn := web["podAnnotations"]; hasPodAnn {
+		t.Fatalf("expected base podAnnotations subtracted, got %#v", web["podAnnotations"])
+	}
+	if _, hasVol := web["extraVolumes"]; hasVol {
+		t.Fatalf("expected base volumes subtracted, got %#v", web["extraVolumes"])
+	}
+	appC := web["containers"].(map[string]any)["app"].(map[string]any)
+	if !reflect.DeepEqual(appC["env"], []any{map[string]any{"name": "APP_ENV", "value": "local"}}) {
+		t.Fatalf("expected only local env kept, got %#v", appC["env"])
+	}
+	if _, hasEF := appC["envFrom"]; hasEF {
+		t.Fatalf("expected base envFrom subtracted, got %#v", appC["envFrom"])
+	}
+	if _, hasVM := appC["volumeMounts"]; hasVM {
+		t.Fatalf("expected base volumeMounts subtracted, got %#v", appC["volumeMounts"])
+	}
+
+	hooksGen, ok := res.Overlay["hooksGeneral"].(map[string]any)
+	if !ok || !reflect.DeepEqual(hooksGen["envFrom"], []any{}) {
+		t.Fatalf("expected hooksGeneral.envFrom=[] override, got %#v", res.Overlay["hooksGeneral"])
+	}
+}
+
+func TestMapResourcesAllNativeResourceKinds(t *testing.T) {
+	t.Parallel()
+
+	resources := []*unstructured.Unstructured{
+		{Object: map[string]any{
+			"apiVersion": "apps/v1", "kind": "StatefulSet",
+			"metadata": map[string]any{"name": "prototype-db"},
+			"spec": map[string]any{
+				"replicas": int64(1), "serviceName": "prototype-db-headless", "minReadySeconds": int64(5),
+				"template":             map[string]any{"spec": map[string]any{"containers": []any{map[string]any{"name": "db", "image": "postgres:16"}}}},
+				"volumeClaimTemplates": []any{map[string]any{"metadata": map[string]any{"name": "data"}}},
+			},
+		}},
+		{Object: map[string]any{
+			"apiVersion": "apps/v1", "kind": "DaemonSet",
+			"metadata": map[string]any{"name": "prototype-agent"},
+			"spec": map[string]any{
+				"updateStrategy": map[string]any{"type": "RollingUpdate"},
+				"template":       map[string]any{"spec": map[string]any{"containers": []any{map[string]any{"name": "agent", "image": "fluentbit:3.0"}}}},
+			},
+		}},
+		{Object: map[string]any{
+			"apiVersion": "v1", "kind": "Pod",
+			"metadata": map[string]any{"name": "prototype-debug"},
+			"spec":     map[string]any{"containers": []any{map[string]any{"name": "sh", "image": "alpine:3.20"}}},
+		}},
+		{Object: map[string]any{
+			"apiVersion": "batch/v1", "kind": "Job",
+			"metadata": map[string]any{"name": "prototype-seed"},
+			"spec": map[string]any{
+				"backoffLimit": int64(2),
+				"template":     map[string]any{"spec": map[string]any{"containers": []any{map[string]any{"name": "seed", "image": "busybox:1.36"}}}},
+			},
+		}},
+		{Object: map[string]any{
+			"apiVersion": "batch/v1", "kind": "CronJob",
+			"metadata": map[string]any{"name": "prototype-cleanup"},
+			"spec": map[string]any{
+				"schedule": "0 * * * *", "concurrencyPolicy": "Forbid", "timeZone": "UTC",
+				"jobTemplate": map[string]any{
+					"metadata": map[string]any{"labels": map[string]any{"job": "cleanup"}},
+					"spec":     map[string]any{"template": map[string]any{"spec": map[string]any{"containers": []any{map[string]any{"name": "clean", "image": "busybox:1.36"}}}}},
+				},
+			},
+		}},
+		{Object: map[string]any{
+			"apiVersion": "v1", "kind": "Service",
+			"metadata": map[string]any{"name": "prototype-api"},
+			"spec":     map[string]any{"ports": []any{map[string]any{"name": "http", "port": int64(80), "targetPort": int64(8080)}}},
+		}},
+		{Object: map[string]any{
+			"apiVersion": "networking.k8s.io/v1", "kind": "Ingress",
+			"metadata": map[string]any{"name": "prototype-web"},
+			"spec": map[string]any{
+				"ingressClassName": "nginx",
+				"rules": []any{map[string]any{
+					"host": "app.example.com",
+					"http": map[string]any{"paths": []any{map[string]any{
+						"path": "/", "pathType": "Prefix",
+						"backend": map[string]any{"service": map[string]any{"name": "prototype-api", "port": map[string]any{"number": int64(80)}}},
+					}}},
+				}},
+			},
+		}},
+		{Object: map[string]any{
+			"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+			"metadata": map[string]any{"name": "prototype-deny"},
+			"spec":     map[string]any{"podSelector": map[string]any{}, "policyTypes": []any{"Ingress"}},
+		}},
+		{Object: map[string]any{
+			"apiVersion": "v1", "kind": "ConfigMap",
+			"metadata": map[string]any{"name": "prototype-cfg"},
+			"data":     map[string]any{"APP_MODE": "prod"},
+		}},
+		{Object: map[string]any{
+			"apiVersion": "v1", "kind": "Secret",
+			"metadata": map[string]any{"name": "prototype-creds"},
+			"data":     map[string]any{"token": "c2VjcmV0"},
+		}},
+		{Object: map[string]any{
+			"apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler",
+			"metadata": map[string]any{"name": "prototype-web"},
+			"spec": map[string]any{
+				"scaleTargetRef": map[string]any{"apiVersion": "apps/v1", "kind": "Deployment", "name": "prototype-web"},
+				"minReplicas":    int64(2), "maxReplicas": int64(5),
+				"metrics": []any{map[string]any{"type": "Resource", "resource": map[string]any{"name": "cpu", "target": map[string]any{"type": "Utilization", "averageUtilization": int64(80)}}}},
+			},
+		}},
+		{Object: map[string]any{
+			"apiVersion": "policy/v1", "kind": "PodDisruptionBudget",
+			"metadata": map[string]any{"name": "prototype-web"},
+			"spec":     map[string]any{"minAvailable": int64(1)},
+		}},
+		{Object: map[string]any{
+			"apiVersion": "v1", "kind": "ServiceAccount",
+			"metadata":         map[string]any{"name": "prototype-sa"},
+			"imagePullSecrets": []any{map[string]any{"name": "regcred"}},
+		}},
+		{Object: map[string]any{
+			"apiVersion": "v1", "kind": "PersistentVolumeClaim",
+			"metadata": map[string]any{"name": "prototype-data"},
+			"spec": map[string]any{
+				"accessModes": []any{"ReadWriteOnce"},
+				"resources":   map[string]any{"requests": map[string]any{"storage": "10Gi"}},
+			},
+		}},
+		{Object: map[string]any{
+			"apiVersion": "v1", "kind": "PersistentVolume",
+			"metadata": map[string]any{"name": "prototype-vol"},
+			"spec": map[string]any{
+				"capacity":    map[string]any{"storage": "10Gi"},
+				"accessModes": []any{"ReadWriteOnce"},
+				"hostPath":    map[string]any{"path": "/data"},
+			},
+		}},
+	}
+
+	res, err := MapResources(resources, MapOptions{
+		ReleaseName: "prototype",
+		Strict:      true,
+	})
+	if err != nil {
+		t.Fatalf("expected all 15 native kinds to map cleanly in strict mode, got: %v", err)
+	}
+
+	for _, section := range []string{
+		"statefulSets", "daemonSets", "pods", "jobs", "cronJobs",
+		"services", "ingresses", "networkPolicies", "configMaps", "secrets",
+		"hpas", "pdbs", "serviceAccount", "pvcs", "pvs",
+	} {
+		if _, ok := res.Overlay[section]; !ok {
+			t.Errorf("missing expected section %q in overlay", section)
+		}
+	}
+
+	secretData := res.Overlay["secrets"].(map[string]any)["creds"].(map[string]any)["data"].(map[string]any)
+	if secretData["token"] != "b64:c2VjcmV0" {
+		t.Fatalf("expected b64 passthrough in secret data, got %#v", secretData)
+	}
+	cron := res.Overlay["cronJobs"].(map[string]any)["cleanup"].(map[string]any)
+	if cron["singleOnly"] != true {
+		t.Fatalf("expected concurrencyPolicy=Forbid -> singleOnly=true, got %#v", cron)
+	}
+	gen := res.Overlay["generic"].(map[string]any)
+	if v, exists := gen["hookAnnotations"]; !exists || v != nil {
+		t.Fatalf("expected generic.hookAnnotations=null for non-hook ConfigMap/Secret, got %#v", gen)
+	}
 }
