@@ -10,7 +10,7 @@ import (
 // causes CUE validation to fail so the workload routes to extraDeploy.
 #ContainerInput: close({
 	name:             string & !=""
-	image:            string & =~"^([^@]+/)?[^/:@]+:[^/:@]+$"
+	image:            string & =~"^([^@]+/)?[^/:@]+:[^/:@]+(@[A-Za-z0-9]+([+._-][A-Za-z0-9]+)*:[0-9a-fA-F]{32,})?$"
 	imagePullPolicy?: string
 	stdin?:           bool
 	tty?:             bool
@@ -32,11 +32,14 @@ import (
 #MapContainerFields: {
 	#in: #ContainerInput
 
-	let _parts = strings.Split(#in.image, ":")
+	// Split the name and tag before the digest, which has its own colon.
+	let _taggedName = strings.Split(#in.image, "@")[0]
+	let _parts = strings.Split(_taggedName, ":")
+	let _image = strings.Join(list.Take(_parts, len(_parts)-1), ":")
 
 	out: {
-		image:    strings.Join(list.Take(_parts, len(_parts)-1), ":")
-		imageTag: _parts[len(_parts)-1]
+		image:    _image
+		imageTag: strings.TrimPrefix(#in.image, _image+":")
 		for k, v in #in {
 			if k == "imagePullPolicy" {
 				if v != "IfNotPresent" {
