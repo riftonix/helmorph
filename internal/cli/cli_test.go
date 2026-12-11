@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/riftonix/helmorph/internal/helmorph"
+	"github.com/riftonix/helmorph/internal/manifest"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/yaml"
 )
@@ -514,7 +514,7 @@ services:
 		}
 	})
 
-	t.Run("convert rejects unprefixed deployment without base releasePrefix", func(t *testing.T) {
+	t.Run("convert falls back to releasePrefix dash for unprefixed deployment without base", func(t *testing.T) {
 		t.Parallel()
 		unprefixed := readBaseline(t).DeepCopy()
 		unprefixed.SetName("web")
@@ -527,8 +527,28 @@ services:
 			"convert", "--release-name", "prototype",
 			path,
 		}, nil)
+		if code != 0 || (!strings.Contains(stdout, `releasePrefix: "-"`) && !strings.Contains(stdout, `releasePrefix: '-'`)) {
+			t.Fatalf("expected releasePrefix '-' fallback: exit %d, stdout %q, stderr %q", code, stdout, stderr)
+		}
+	})
+
+	t.Run("convert --strict rejects unprefixed deployment when base sets releasePrefix", func(t *testing.T) {
+		t.Parallel()
+		unprefixed := readBaseline(t).DeepCopy()
+		unprefixed.SetName("web")
+		data, err := yaml.Marshal(unprefixed.Object)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := writeFile("unprefixed-strict.yaml", string(data))
+		prodBase := writeFile("prod-prefix.yaml", "releasePrefix: prod\n")
+		code, stdout, stderr := runCLI([]string{
+			"convert", "--strict", "--release-name", "prototype",
+			"--base-values", prodBase,
+			path,
+		}, nil)
 		if code == 0 || stdout != "" || !strings.Contains(stderr, "effective NXS naming prefix") {
-			t.Fatalf("expected naming prefix error: exit %d, stdout %q, stderr %q", code, stdout, stderr)
+			t.Fatalf("expected strict naming prefix error: exit %d, stdout %q, stderr %q", code, stdout, stderr)
 		}
 	})
 }
@@ -633,11 +653,11 @@ func readBaseline(t *testing.T) *unstructured.Unstructured {
 	if err != nil {
 		t.Fatal(err)
 	}
-	baseline, err := helmorph.ReadSingleDeployment(data)
-	if err != nil {
-		t.Fatal(err)
+	resources, err := manifest.Decode(data)
+	if err != nil || len(resources) != 1 {
+		t.Fatalf("decode baseline: len=%d err=%v", len(resources), err)
 	}
-	return baseline
+	return resources[0]
 }
 
 func testDataPath(t *testing.T, name string) string {

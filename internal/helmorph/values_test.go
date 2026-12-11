@@ -4,6 +4,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
 func TestParseValuesYAML(t *testing.T) {
@@ -200,7 +202,7 @@ func TestPruneOverlay(t *testing.T) {
 			},
 		}
 
-		got := pruneOverlay(loaded, base, overlay, target, testReleaseName, "")
+		got := pruneOverlay(loaded, base, overlay, []*unstructured.Unstructured{target}, testReleaseName, "")
 		want := map[string]any{
 			"deployments": map[string]any{
 				"web": map[string]any{
@@ -230,7 +232,7 @@ func TestPruneOverlay(t *testing.T) {
 			},
 		}
 
-		got := pruneOverlay(loaded, base, overlay, target, testReleaseName, "")
+		got := pruneOverlay(loaded, base, overlay, []*unstructured.Unstructured{target}, testReleaseName, "")
 		if len(got) != 0 {
 			t.Fatalf("expected empty overlay, got %#v", got)
 		}
@@ -262,7 +264,7 @@ func TestPruneOverlay(t *testing.T) {
 			},
 		}
 
-		got := pruneOverlay(loaded, base, overlay, target, testReleaseName, "")
+		got := pruneOverlay(loaded, base, overlay, []*unstructured.Unstructured{target}, testReleaseName, "")
 		if !reflect.DeepEqual(got, overlay) {
 			t.Fatalf("expected unsatisfied fields and disablement to be preserved:\ngot:  %#v\nwant: %#v", got, overlay)
 		}

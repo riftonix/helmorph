@@ -8,7 +8,7 @@ Start with the [prototype tutorial](docs/tutorials/README.md) or browse the [doc
 
 ## Design direction
 
-The diagram below shows the planned pipeline. The current prototype supports [conversion and verification of one Deployment](docs/reference/README.md).
+The diagram below shows the conversion pipeline. Helmorph converts multi-resource Kubernetes manifests and `helm get all` releases to verified `nxs-universal-chart` `3.2.5` values with automatic `extraDeploy` fallback ([CLI reference](docs/reference/README.md)).
 
 ```text
 kubectl manifests

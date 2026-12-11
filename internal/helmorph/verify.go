@@ -62,21 +62,6 @@ func VerifyValues(ctx context.Context, loader *ocichart.Loader, opts VerifyOptio
 	return report.Err()
 }
 
-func renderAndVerify(loaded *chart.Chart, values map[string]any, reference *unstructured.Unstructured, releaseName, renderNamespace string) error {
-	if err := manifest.ValidateNamespace(reference); err != nil {
-		return err
-	}
-	namespace := renderNamespace
-	if namespace == "" {
-		namespace = reference.GetNamespace()
-	}
-	report, err := renderAndVerifySet(loaded, values, []*unstructured.Unstructured{reference}, releaseName, namespace)
-	if err != nil {
-		return err
-	}
-	return report.Err()
-}
-
 func renderAndVerifySet(loaded *chart.Chart, values map[string]any, references []*unstructured.Unstructured, releaseName, renderNamespace string) (*manifest.VerifyReport, error) {
 	namespace := renderNamespace
 	if namespace == "" {

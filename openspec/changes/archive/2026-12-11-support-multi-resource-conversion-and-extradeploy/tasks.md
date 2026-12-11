@@ -23,15 +23,15 @@
 
 ## 4. Render-Verified Fallback Loop, Multi-Resource Pruning, and End-to-End Verification
 
-- [ ] 4.1 Update `internal/helmorph/convert.go` and `internal/helmorph/values.go`:
+- [x] 4.1 Update `internal/helmorph/convert.go` and `internal/helmorph/values.go`:
   - Wire `Convert` to `input.Parse`, `input.ResolveReleaseName`, `input.ResolveRenderNamespace`, base-additive probing, bounded render-verified `extraDeploy` convergence loop (`--strict` disables fallback), and multi-resource transactional `pruneOverlay` against `manifest.VerifySet`.
   - Confirm `internal/helmorph` retains zero `cuelang.org/go` imports and zero hardcoded NXS chart keys.
-- [ ] 4.2 Add end-to-end tests in `internal/helmorph/convert_test.go`, `internal/cli/cli_test.go`, and `cmd/helmorph/main_test.go` covering:
+- [x] 4.2 Add end-to-end tests in `internal/helmorph/convert_test.go`, `internal/cli/cli_test.go`, and `cmd/helmorph/main_test.go` covering:
   - Piping `helm get all` output (with `NAME`, `NAMESPACE`, `HOOKS`, `MANIFEST`, `NOTES`) into `helmorph convert` without `--release-name` and verifying the output with `helmorph verify values.yaml`.
   - CRPT-like multi-resource release (Deployment + Services + Ingress + migration hook Job + `HTTPRoute` + `VMServiceScrape` + shared `nxs.yaml` base values).
   - `extraDeploy` fallback for CRDs, unsupported fields, Go template escaping (`{{ ... }}`), release-scoped vs cross-namespace `metadata.namespace`, and `--strict` rejection.
   - `releasePrefix: "-"` fallback without `--base-values`.
-- [ ] 4.3 Run `go test ./...` and `go vet ./...`, and update `docs/reference/README.md`, `docs/how-to/README.md`, `docs/tutorials/README.md`, and `docs/explanation/README.md`.
+- [x] 4.3 Run `go test ./...` and `go vet ./...`, and update `docs/reference/README.md`, `docs/how-to/README.md`, `docs/tutorials/README.md`, and `docs/explanation/README.md`.
 
 ## Workflow follow-up
 

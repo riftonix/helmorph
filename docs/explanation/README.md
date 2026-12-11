@@ -2,8 +2,18 @@
 
 ## Why Helmorph renders the chart
 
-Different values can produce the same Deployment. Helmorph checks the rendered resources against the manifest rather than comparing values files. `convert` proposes native chart values and emits them only after verification. `verify` runs the same check on values you supply.
+Different values can produce the same Kubernetes manifests. Helmorph uses the embedded Helm v4 renderer as the source of truth: `convert` proposes native `nxs-universal-chart` `3.2.5` values via CUE rules, renders the full chart, and emits `values.yaml` only after verification confirms the rendered resource set matches the input. `verify` runs the exact same render and normalized comparison on values you supply.
 
-The rendered set must contain exactly the expected Deployment. YAML key order and top-level `status` do not affect the result; extra resources and reordered lists can cause a mismatch.
+## Shared normalization policy
 
-With base values, the same check applies to the combined render. The CUE rules in `internal/mapping` propose the NXS overlay, including overrides to disable inherited resources. Helmorph tries removing redundant overlay fields and keeps a removal only if the chart still renders the expected Deployment. Both commands use the same Helm render and comparison to decide whether the result matches.
+Both `convert` and `verify` normalize input and rendered resources before comparing them:
+
+- **Cluster runtime fields** (`status`, `metadata.uid`, `resourceVersion`, `generation`, `creationTimestamp`, `managedFields`, `selfLink`, and Helm/kubectl runtime annotations) are stripped so live `kubectl get -o yaml` exports verify cleanly.
+- **NXS-forced metadata labels** (`app.kubernetes.io/name`, `app.kubernetes.io/instance`, `helm.sh/chart`, `app.kubernetes.io/managed-by`, `app.kubernetes.io/version`) are ignored on resource metadata and pod template metadata so releases migrated from legacy Helm charts do not fail on chart metadata. Selectors (`spec.selector.matchLabels`, `Service.spec.selector`) are **never** relaxed because selectors are immutable in Kubernetes.
+- **Empty collections and NXS-unavoidable Kubernetes defaults** (empty `annotations`/`labels`/`volumes`/`volumeMounts`, `Deployment.spec.progressDeadlineSeconds: 600`, `imagePullPolicy: IfNotPresent`, `Service` port `protocol: TCP`, `Ingress` `pathType: Prefix`, and release-scoped `metadata.namespace`) are normalized identically on both sides.
+
+## Render-verified `extraDeploy` fallback and base pruning
+
+Resources whose kind or fields cannot be represented natively in `nxs-universal-chart` `3.2.5` (such as CRDs, `hostNetwork`, digest images, or resources that fail per-resource render verification) automatically fall back to `extraDeploy` unless `--strict` is set. Fallback manifests escape `{{`/`}}` for Helm `tpl` rendering and strip release-scoped `metadata.namespace` while preserving cross-namespace metadata.
+
+With `--base-values`, Helmorph probes rendered additive settings from `generic` and `*General` so inherited entries are not duplicated, disables extraneous rendered base resources without nullifying inactive conditional `extraDeploy` entries, and transactionally prunes redundant overlay keys only when re-rendering confirms full-set equivalence.

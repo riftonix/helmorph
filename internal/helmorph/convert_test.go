@@ -4,6 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"go/parser"
+	"go/token"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -49,22 +53,24 @@ func TestConvertBaseline(t *testing.T) {
 	}
 }
 
-func TestReadSingleDeploymentRejectsUnsupportedInput(t *testing.T) {
+func TestConvertRejectsEmptyAndMalformedInput(t *testing.T) {
 	t.Parallel()
 
-	service := []byte("apiVersion: v1\nkind: Service\nmetadata:\n  name: web\n")
 	tests := []struct {
 		name     string
 		manifest []byte
 		contains string
 	}{
-		{name: "different kind", manifest: service, contains: "expected apps/v1 Deployment"},
-		{name: "multiple resources", manifest: append(readTestData(t, "baseline-deployment.yaml"), append([]byte("---\n"), service...)...), contains: "exactly one resource"},
+		{name: "empty input", manifest: []byte(""), contains: "contains no resources"},
+		{name: "malformed YAML", manifest: []byte("apiVersion: [unclosed\n"), contains: "decode YAML"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			_, err := ReadSingleDeployment(test.manifest)
+			_, err := Convert(context.Background(), ocichart.DefaultLoader(), ConvertOptions{
+				Manifest:    test.manifest,
+				ReleaseName: testReleaseName,
+			})
 			if err == nil || !strings.Contains(err.Error(), test.contains) {
 				t.Fatalf("expected error containing %q, got %v", test.contains, err)
 			}
@@ -116,8 +122,9 @@ func TestConvertRejectsUnsupportedDeploymentShape(t *testing.T) {
 			if _, err := Convert(context.Background(), ocichart.DefaultLoader(), ConvertOptions{
 				Manifest:    variantYAML,
 				ReleaseName: testReleaseName,
+				Strict:      true,
 			}); err == nil {
-				t.Fatalf("expected Convert to reject %s", test.name)
+				t.Fatalf("expected strict Convert to reject %s", test.name)
 			}
 		})
 	}
@@ -174,9 +181,10 @@ func TestConvertRejectsChangedSelector(t *testing.T) {
 	_, err = Convert(context.Background(), ocichart.DefaultLoader(), ConvertOptions{
 		Manifest:    variantYAML,
 		ReleaseName: testReleaseName,
+		Strict:      true,
 	})
 	if err == nil || !strings.Contains(err.Error(), "spec.selector.matchLabels.app.kubernetes.io/name") {
-		t.Fatalf("expected selector field path, got %v", err)
+		t.Fatalf("expected selector field path in strict mode, got %v", err)
 	}
 }
 
@@ -786,7 +794,35 @@ envs:
 		}
 	})
 
-	t.Run("rejects unprefixed deployment without base releasePrefix", func(t *testing.T) {
+	t.Run("unprefixed deployment without base releasePrefix falls back to releasePrefix dash", func(t *testing.T) {
+		t.Parallel()
+		unprefixed := readBaseline(t).DeepCopy()
+		unprefixed.SetName("web")
+		unprefixedYAML, err := yaml.Marshal(unprefixed.Object)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := Convert(ctx, loader, ConvertOptions{
+			Manifest:    unprefixedYAML,
+			ReleaseName: testReleaseName,
+		})
+		if err != nil {
+			t.Fatalf("expected releasePrefix '-' fallback, got %v", err)
+		}
+		values := decodeValues(t, out)
+		if values.Object["releasePrefix"] != "-" {
+			t.Fatalf("expected releasePrefix '-', got %#v", values.Object["releasePrefix"])
+		}
+		if err := VerifyValues(ctx, loader, VerifyOptions{
+			Values:      out,
+			Reference:   unprefixedYAML,
+			ReleaseName: testReleaseName,
+		}); err != nil {
+			t.Fatalf("verify unprefixed fallback output failed: %v", err)
+		}
+	})
+
+	t.Run("strict mode rejects unprefixed deployment when base explicitly sets releasePrefix", func(t *testing.T) {
 		t.Parallel()
 		unprefixed := readBaseline(t).DeepCopy()
 		unprefixed.SetName("web")
@@ -797,11 +833,408 @@ envs:
 		_, err = Convert(ctx, loader, ConvertOptions{
 			Manifest:    unprefixedYAML,
 			ReleaseName: testReleaseName,
+			BaseValues:  [][]byte{[]byte("releasePrefix: prod\n")},
+			Strict:      true,
 		})
-		if err == nil || !strings.Contains(err.Error(), `does not match effective NXS naming prefix "prototype-"`) {
+		if err == nil || !strings.Contains(err.Error(), `does not match effective NXS naming prefix "prod-"`) {
 			t.Fatalf("expected naming mismatch error, got %v", err)
 		}
 	})
+}
+
+func TestConvertCRPTStyleMultiResourceHelmGetAll(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	loader := ocichart.DefaultLoader()
+
+	nxsBase := []byte(`releasePrefix: "-"
+defaultImagePullPolicy: IfNotPresent
+
+deployedBy: "ci-bot"
+paasTracing:
+  enabled: false
+
+crptTemplates:
+  paasTracingConfigMap: >-
+    {{- printf "%s-paas-tracing" .Release.Name | trunc 63 | trimSuffix "-" -}}
+
+generic:
+  podAnnotations:
+    deployed-by: "{{ .Values.deployedBy }}"
+  extraVolumes:
+    - name: kerberos-config
+      configMap:
+        name: kerberos-config
+        optional: true
+  volumeMounts:
+    - name: kerberos-config
+      mountPath: /etc/kerberos
+      readOnly: true
+
+extraDeploy:
+  crpt-paas-tracing: |
+    {{- if .Values.paasTracing.enabled }}
+    apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: {{ tpl .Values.crptTemplates.paasTracingConfigMap $ | quote }}
+      namespace: {{ .Release.Namespace | quote }}
+    data:
+      OTEL_ENABLED: "true"
+    {{- end }}
+
+deploymentsGeneral:
+  annotations:
+    deployed-by: "{{ .Values.deployedBy }}"
+  envFrom:
+    - configMapRef:
+        name: '{{ tpl .Values.crptTemplates.paasTracingConfigMap $ }}'
+        optional: true
+
+hooksGeneral:
+  envFrom:
+    - configMapRef:
+        name: '{{ tpl .Values.crptTemplates.paasTracingConfigMap $ }}'
+        optional: true
+`)
+
+	helmGetAll := []byte(`NAME: prototype
+LAST DEPLOYED: Thu Dec 10 12:00:00 2026
+NAMESPACE: prod
+STATUS: deployed
+REVISION: 3
+USER-SUPPLIED VALUES:
+appPort: 8080
+
+HOOKS:
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: prototype-migration
+  labels:
+    app: prototype
+    helm.sh/chart: legacy-chart-1.0.0
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "0"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  template:
+    metadata:
+      labels:
+        app: prototype
+      annotations:
+        deployed-by: "ci-bot"
+    spec:
+      restartPolicy: Never
+      initContainers:
+        - name: liquibase-replica
+          image: harbor.example.com/app/migration:1.2.3
+          env:
+            - name: DB_HOST
+              value: cockroach-replica
+          volumeMounts:
+            - name: kerberos-config
+              mountPath: /etc/kerberos
+              readOnly: true
+      containers:
+        - name: liquibase
+          image: harbor.example.com/app/migration:1.2.3
+          command: ["sh", "-ec", "echo migrate"]
+          volumeMounts:
+            - name: kerberos-config
+              mountPath: /etc/kerberos
+              readOnly: true
+      volumes:
+        - name: kerberos-config
+          configMap:
+            name: kerberos-config
+            optional: true
+
+MANIFEST:
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prototype
+  namespace: prod
+  uid: "live-uid-999"
+  labels:
+    app: prototype
+    helm.sh/chart: legacy-chart-1.0.0
+  annotations:
+    deployed-by: "ci-bot"
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: prototype
+  template:
+    metadata:
+      labels:
+        app: prototype
+      annotations:
+        deployed-by: "ci-bot"
+    spec:
+      containers:
+        - name: prototype
+          image: harbor.example.com/app/prototype:1.2.3
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: LOGGING_LEVEL
+              value: info
+          envFrom:
+            - configMapRef:
+                name: prototype-paas-tracing
+                optional: true
+          livenessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8080
+            initialDelaySeconds: 30
+          resources:
+            requests:
+              cpu: 500m
+              memory: 512Mi
+          volumeMounts:
+            - name: kerberos-config
+              mountPath: /etc/kerberos
+              readOnly: true
+      volumes:
+        - name: kerberos-config
+          configMap:
+            name: kerberos-config
+            optional: true
+status:
+  availableReplicas: 2
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prototype
+  namespace: prod
+spec:
+  selector:
+    app: prototype
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prototype-monitoring
+  namespace: prod
+  labels:
+    app: prototype
+spec:
+  selector:
+    app: prototype
+  ports:
+    - name: monitoring
+      port: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: prototype-web
+  namespace: prod
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-body-size: 32m
+spec:
+  rules:
+    - host: prototype.prod.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: prototype
+                port:
+                  number: 8080
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: prototype
+  namespace: prod
+  annotations:
+    alert-expr: "{{ $labels.app }}"
+spec:
+  hostnames:
+    - prototype.prod.example.com
+---
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMServiceScrape
+metadata:
+  name: prototype
+  namespace: prod
+spec:
+  endpoints:
+    - path: /actuator/prometheus
+      port: monitoring
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cross-ns-cfg
+  namespace: istio-system
+data:
+  key: val
+
+NOTES:
+Release prototype installed!
+`)
+
+	var diag bytes.Buffer
+	valuesYAML, err := Convert(ctx, loader, ConvertOptions{
+		Manifest:    helmGetAll,
+		BaseValues:  [][]byte{nxsBase},
+		Diagnostics: &diag,
+	})
+	if err != nil {
+		t.Fatalf("CRPT-style Convert failed: %v\ndiagnostics:\n%s", err, diag.String())
+	}
+
+	if !strings.Contains(diag.String(), "inferred --release-name=prototype") {
+		t.Fatalf("expected inferred release name in diagnostics, got %q", diag.String())
+	}
+	if !strings.Contains(diag.String(), "fallback to extraDeploy.") {
+		t.Fatalf("expected extraDeploy fallback diagnostics, got %q", diag.String())
+	}
+
+	values := decodeValues(t, valuesYAML)
+	for _, sec := range []string{"deployments", "services", "ingresses", "hooks", "extraDeploy", "hooksGeneral"} {
+		if _, exists := values.Object[sec]; !exists {
+			t.Fatalf("expected section %q in converted values:\n%s", sec, string(valuesYAML))
+		}
+	}
+	if _, hasPrefix := values.Object["releasePrefix"]; hasPrefix {
+		t.Fatalf("releasePrefix should be omitted when already '-' in base:\n%s", string(valuesYAML))
+	}
+	extra := values.Object["extraDeploy"].(map[string]any)
+	if _, hasInactive := extra["crpt-paas-tracing"]; hasInactive {
+		t.Fatalf("inactive conditional crpt-paas-tracing must not be nullified:\n%s", string(valuesYAML))
+	}
+	routeMeta := extra["httproute-prototype"].(map[string]any)["metadata"].(map[string]any)
+	if _, hasNS := routeMeta["namespace"]; hasNS {
+		t.Fatalf("release-scoped HTTPRoute namespace should be stripped: %#v", routeMeta)
+	}
+	crossCfgMeta := extra["configmap-cross-ns-cfg-istio-system"].(map[string]any)["metadata"].(map[string]any)
+	if crossCfgMeta["namespace"] != "istio-system" {
+		t.Fatalf("cross-namespace ConfigMap namespace must be preserved: %#v", crossCfgMeta)
+	}
+
+	// Verify converted values against the exact same helm get all dump.
+	if err := VerifyValues(ctx, loader, VerifyOptions{
+		BaseValues: [][]byte{nxsBase},
+		Values:     valuesYAML,
+		Reference:  helmGetAll,
+	}); err != nil {
+		t.Fatalf("VerifyValues on converted CRPT-style release failed: %v\nvalues:\n%s", err, string(valuesYAML))
+	}
+
+	// Strict mode must reject the CRDs in this release.
+	if _, err := Convert(ctx, loader, ConvertOptions{
+		Manifest:   helmGetAll,
+		BaseValues: [][]byte{nxsBase},
+		Strict:     true,
+	}); err == nil {
+		t.Fatal("expected --strict Convert to reject unsupported CRDs")
+	}
+}
+
+func TestConvertRenderVerifiedFallbackForStatefulSetWithoutHeadlessService(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	loader := ocichart.DefaultLoader()
+
+	// NXS 3.2.5 automatically renders a headless Service for an enabled StatefulSet
+	// when no matching Service exists. The convergence loop must detect the unexpected
+	// Service and fall back the StatefulSet to extraDeploy.
+	stsOnly := []byte(`apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: prototype-db
+  namespace: default
+spec:
+  replicas: 1
+  serviceName: prototype-db
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: prototype
+      app.kubernetes.io/instance: prototype
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: prototype
+        app.kubernetes.io/instance: prototype
+    spec:
+      containers:
+        - name: db
+          image: postgres:16.4
+`)
+
+	var diag bytes.Buffer
+	out, err := Convert(ctx, loader, ConvertOptions{
+		Manifest:    stsOnly,
+		ReleaseName: testReleaseName,
+		Diagnostics: &diag,
+	})
+	if err != nil {
+		t.Fatalf("expected convergence fallback for StatefulSet without headless Service, got %v", err)
+	}
+	values := decodeValues(t, out)
+	if _, ok := values.Object["extraDeploy"].(map[string]any)["statefulset-prototype-db"]; !ok {
+		t.Fatalf("expected StatefulSet to fall back to extraDeploy:\n%s", string(out))
+	}
+	if err := VerifyValues(ctx, loader, VerifyOptions{
+		Values:      out,
+		Reference:   stsOnly,
+		ReleaseName: testReleaseName,
+	}); err != nil {
+		t.Fatalf("verify of StatefulSet fallback failed: %v", err)
+	}
+
+	if _, err := Convert(ctx, loader, ConvertOptions{
+		Manifest:    stsOnly,
+		ReleaseName: testReleaseName,
+		Strict:      true,
+	}); err == nil {
+		t.Fatal("expected strict mode to fail on unexpected auto-generated headless Service")
+	}
+}
+
+func TestInternalHelmorphHasNoCUEImports(t *testing.T) {
+	t.Parallel()
+
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, filepath.Join(".", entry.Name()), nil, parser.ImportsOnly)
+		if err != nil {
+			t.Fatalf("parse %s: %v", entry.Name(), err)
+		}
+		for _, imp := range file.Imports {
+			if strings.Contains(imp.Path.Value, "cuelang.org/go") {
+				t.Errorf("%s must not import cuelang.org/go (%s)", entry.Name(), imp.Path.Value)
+			}
+		}
+	}
 }
 
 func decodeValues(t *testing.T, data []byte) *unstructured.Unstructured {
