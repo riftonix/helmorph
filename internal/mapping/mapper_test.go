@@ -455,15 +455,29 @@ func TestMapResourcesUnprefixedFallbackAndExtraDeploy(t *testing.T) {
 	}
 }
 
-func TestMapResourcesExtraDeployOmitsNullAnnotations(t *testing.T) {
+func TestMapResourcesExtraDeployOmitsEmptyMetadataFields(t *testing.T) {
 	t.Parallel()
 
-	svc := &unstructured.Unstructured{Object: map[string]any{
+	svcNull := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "v1",
 		"kind":       "Service",
 		"metadata": map[string]any{
 			"name":        "web",
 			"annotations": nil,
+			"labels":      nil,
+			"finalizers":  nil,
+		},
+		"spec": map[string]any{
+			"internalTrafficPolicy": "Local", // Not supported by the native Service rule.
+			"ports":                 []any{map[string]any{"port": int64(80)}},
+		},
+	}}
+	svcEmptyLabels := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Service",
+		"metadata": map[string]any{
+			"name":   "api",
+			"labels": map[string]any{},
 		},
 		"spec": map[string]any{
 			"internalTrafficPolicy": "Local", // Not supported by the native Service rule.
@@ -471,16 +485,22 @@ func TestMapResourcesExtraDeployOmitsNullAnnotations(t *testing.T) {
 		},
 	}}
 
-	res, err := MapResources([]*unstructured.Unstructured{svc}, MapOptions{ReleaseName: "prototype"})
+	res, err := MapResources([]*unstructured.Unstructured{svcNull, svcEmptyLabels}, MapOptions{ReleaseName: "prototype"})
 	if err != nil {
 		t.Fatalf("MapResources failed: %v", err)
 	}
-	if len(res.Decisions) != 1 || !res.Decisions[0].IsFallback {
-		t.Fatalf("expected Service to fall back to extraDeploy, got %#v", res.Decisions)
+	if len(res.Decisions) != 2 || !res.Decisions[0].IsFallback || !res.Decisions[1].IsFallback {
+		t.Fatalf("expected Services to fall back to extraDeploy, got %#v", res.Decisions)
 	}
-	_, found, err := unstructured.NestedFieldNoCopy(res.Overlay, "extraDeploy", "service-web", "metadata", "annotations")
+	for _, field := range []string{"annotations", "labels", "finalizers"} {
+		_, found, err := unstructured.NestedFieldNoCopy(res.Overlay, "extraDeploy", "service-web", "metadata", field)
+		if found || err != nil {
+			t.Fatalf("expected fallback to omit null %s, got %#v (err: %v)", field, res.Overlay, err)
+		}
+	}
+	_, found, err := unstructured.NestedFieldNoCopy(res.Overlay, "extraDeploy", "service-api", "metadata", "labels")
 	if found || err != nil {
-		t.Fatalf("expected fallback to omit null annotations, got %#v (err: %v)", res.Overlay, err)
+		t.Fatalf("expected fallback to omit empty labels, got %#v (err: %v)", res.Overlay, err)
 	}
 }
 
