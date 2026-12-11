@@ -53,26 +53,82 @@ func TestConvertBaseline(t *testing.T) {
 	}
 }
 
-func TestConvertBareServiceAccount(t *testing.T) {
+func TestConvertBareResources(t *testing.T) {
 	t.Parallel()
 
-	valuesYAML, err := Convert(context.Background(), ocichart.DefaultLoader(), ConvertOptions{
-		Manifest: []byte(`apiVersion: v1
+	tests := []struct {
+		name     string
+		manifest string
+		section  string
+		key      string
+	}{
+		{
+			name: "ServiceAccount",
+			manifest: `apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: prototype-workload
   annotations:
-`),
-		ReleaseName: testReleaseName,
-		Strict:      true,
-	})
-	if err != nil {
-		t.Fatal(err)
+`,
+			section: "serviceAccount",
+			key:     "workload",
+		},
+		{
+			name: "ConfigMap",
+			manifest: `apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prototype-empty
+`,
+			section: "configMaps",
+			key:     "empty",
+		},
+		{
+			name: "Secret",
+			manifest: `apiVersion: v1
+kind: Secret
+metadata:
+  name: prototype-empty
+type: Opaque
+`,
+			section: "secrets",
+			key:     "empty",
+		},
+		{
+			name: "PodDisruptionBudget",
+			manifest: `apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: prototype-empty
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: prototype
+      app.kubernetes.io/instance: prototype
+`,
+			section: "pdbs",
+			key:     "empty",
+		},
 	}
-	values := decodeValues(t, valuesYAML)
-	disabled, found, err := unstructured.NestedBool(values.Object, "serviceAccount", "workload", "disabled")
-	if err != nil || !found || disabled {
-		t.Fatalf("expected a native enabled ServiceAccount, got %s (err: %v)", valuesYAML, err)
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			valuesYAML, err := Convert(context.Background(), ocichart.DefaultLoader(), ConvertOptions{
+				Manifest:    []byte(tc.manifest),
+				ReleaseName: testReleaseName,
+				Strict:      true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			values := decodeValues(t, valuesYAML)
+			disabled, found, err := unstructured.NestedBool(values.Object, tc.section, tc.key, "disabled")
+			if err != nil || !found || disabled {
+				t.Fatalf("expected a native enabled %s, got %s (err: %v)", tc.name, valuesYAML, err)
+			}
+		})
 	}
 }
 

@@ -92,10 +92,7 @@ package nxs
 	let _matchLabels = (#OptMap & {#obj: _selectorObj, #k: "matchLabels"}).val
 	let _extraSelector = (#ExtraSelectorLabels & {#ctx: ctx, #selector: _matchLabels}).result
 
-	entry: {
-		if _baseDisabled {
-			disabled: false
-		}
+	let _fields = {
 		if len(_labels) > 0 {
 			labels: _labels
 		}
@@ -117,6 +114,13 @@ package nxs
 		}
 		if len(_extraSelector) > 0 {
 			extraSelectorLabels: _extraSelector
+		}
+	}
+
+	entry: _fields & {
+		// The chart skips empty resource entries.
+		if _baseDisabled || len(_fields) == 0 {
+			disabled: false
 		}
 	}
 }
