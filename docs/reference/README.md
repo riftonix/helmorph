@@ -1,21 +1,42 @@
 # CLI Reference
 
 ```text
-helmorph convert [--chart-source SOURCE] [--base-values FILE]... --release-name NAME DEPLOYMENT
-helmorph verify [--chart-source SOURCE] [--base-values FILE]... --release-name NAME --values VALUES --reference DEPLOYMENT
+helmorph convert [--chart-source SOURCE] [--release-name NAME] [--namespace NS] [--base-values FILE]... [--strict] [MANIFEST | -]
+helmorph verify  [--chart-source SOURCE] [--release-name NAME] [--namespace NS] [--base-values FILE]... [--reference MANIFEST | -] VALUES
 ```
 
 Use `--` for long flags. Run `helmorph --help` or `helmorph <command> --help` to display help on `stdout`.
+
+## Chart Source and Caching
 
 Both commands use `oci://registry.nixys.ru/nuc/nxs-universal-chart:3.2.5` by default. `SOURCE` selects an OCI repository with an optional `:3.2.5` tag; an omitted tag resolves to `3.2.5`. Local chart archives and the former `--chart` flag are not supported.
 
 The first render anonymously fetches the chart, verifies its archive checksum and metadata, and saves it under `os.UserCacheDir()/helmorph/charts/`. A verified cached archive is reused without registry access. Each resolved OCI source has a separate cache entry.
 
-Both commands require a YAML file containing exactly one `apps/v1 Deployment`. Rendering uses the Deployment's `metadata.namespace`, or `default` if missing or empty. `convert` requires explicit `spec.replicas` and one container with an explicit image tag. It writes verified overlay YAML to `stdout`. `verify` applies the file from `--values` as the overlay and writes no output on a match.
+## Input Formats and Standard Input
 
-Each `--base-values` takes one YAML file. Both commands merge these files in flag order, with later files taking precedence, then apply the overlay last. Helm coalesces the result with the chart defaults and validates it before rendering.
+Both `convert` and `verify` accept either:
 
-The Deployment name must match how the chart renders it with the selected release name and values. For example, with the default naming rules, release `prototype` and key `web` produce `prototype-web`. For an unprefixed name such as `web`, set `releasePrefix: "-"` in a base file for `convert`.
+- `helm get all <release> [-n <ns>]` output (auto-detected by `NAME:` header and `HOOKS:` / `MANIFEST:` sections; extracts release name, optional namespace, and all hook and manifest resources while ignoring values and `NOTES:`); or
+- Plain single- or multi-document Kubernetes YAML (`helm get manifest`, `kubectl get -o yaml`, or files).
+
+On `convert`, omitting the positional path or passing `-` reads manifests from `stdin`. On `verify`, `VALUES` is passed as the required positional argument (the former `--values` flag is removed), and omitting `--reference` or passing `--reference -` reads reference manifests from `stdin`. Interactive terminal `stdin` is rejected when input is omitted.
+
+## Optional `--release-name` and `--namespace`
+
+- `--release-name` is optional. When omitted, it is inferred in order from:
+  1. `helm get all` `NAME:` header;
+  2. unambiguous `metadata.annotations["meta.helm.sh/release-name"]`;
+  3. unambiguous `metadata.labels["app.kubernetes.io/instance"]`.
+  Inferred release names are reported on `stderr`.
+- `--namespace` is optional and used only for internal Helm rendering (never emitted into native `values.yaml`). When omitted, it is inferred from `helm get all` `NAMESPACE:`, then `meta.helm.sh/release-namespace`, then unambiguous resource `metadata.namespace`, defaulting to `default`.
+
+## Base Values, Naming, and Fallbacks
+
+- Each `--base-values` takes one YAML file, merged left-to-right before applying the overlay. Additive base defaults under `generic` and `*General` are subtracted from per-resource native mappings, and overlay keys already reproduced by base values are pruned transactionally.
+- Resource keys are derived from `metadata.name` using the effective NXS naming prefix (`releasePrefix`, `nameOverride`, `generic.fullnameOverride`, `generic.nameSuffix`). When `--base-values` does not set `releasePrefix` and input names are unprefixed, `convert` falls back to emitting `releasePrefix: "-"`.
+- Native CUE rules cover `deployments`, `statefulSets`, `daemonSets`, `pods`, `jobs`, `cronJobs`, `hooks`, `services`, `ingresses`, `networkPolicies`, `configMaps`, `secrets`, `hpas`, `pdbs`, `serviceAccount`, `pvcs`, and `pvs`.
+- Unsupported kinds/CRDs, unsupported fields, or resources failing render verification automatically fall back to `extraDeploy` (with Go template `{{`/`}}` escaping, release-scoped `metadata.namespace` stripped, and cross-namespace `metadata.namespace` preserved) and are logged to `stderr`. Pass `--strict` to disable `extraDeploy` fallback.
 
 ## Exit Codes
 

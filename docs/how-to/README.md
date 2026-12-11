@@ -1,48 +1,68 @@
 # How-to Guides
 
-## Convert a Deployment to Helm values
+## Convert a Helm release via `helm get all`
 
-Pass one `apps/v1 Deployment` with explicit `spec.replicas` and one container with an explicit image tag. Set the Helm release name and redirect `stdout` to a values file:
+Pipe `helm get all` directly into `helmorph convert`. Helmorph automatically detects the format, infers the release name and render namespace, includes both `MANIFEST:` and `HOOKS:`, maps supported resources natively, and falls back unsupported CRDs or fields to `extraDeploy`:
 
 ```sh
-./helmorph convert \
-  --release-name prototype deployment.yaml > values.yaml
+helm get all prototype -n prod | helmorph convert > values.yaml
 ```
 
-The command writes verified YAML values. It uses the pinned official OCI chart by default and caches the verified archive for later conversions. To use a byte-identical mirror, add `--chart-source oci://registry.example.com/charts/nxs-universal-chart:3.2.5`.
-
-## Check edited Helm values
-
-Use the release name you used to generate the values. Pass the original Deployment as the reference:
+With layered shared base values:
 
 ```sh
-./helmorph verify \
-  --release-name prototype --values values.yaml --reference deployment.yaml
+helm get all prototype -n prod \
+  | helmorph convert \
+      --base-values nxs.yaml \
+      --base-values nxs-jmx.yaml \
+      --base-values nxs-kerberos.yaml > values.yaml
 ```
 
-The command uses the pinned official chart by default. To use a byte-identical OCI mirror, add `--chart-source oci://registry.example.com/charts/nxs-universal-chart:3.2.5`. The tag can be omitted because `3.2.5` is the only supported version.
-
-If the rendered output differs, use the field path or resource identity reported on `stderr` to find the difference. See [exit codes](../reference/README.md#exit-codes).
-
-## Convert and verify with shared values
-
-Pass one `--base-values` per file, from the most general layer to the most specific. When you verify the generated overlay, pass the same base files in the same order:
+## Convert from `helm get manifest`, `kubectl`, or a file
 
 ```sh
-./helmorph convert \
+# From helm get manifest (inferred or explicit release name / namespace)
+helm get manifest prototype -n prod | helmorph convert --base-values nxs.yaml > values.yaml
+helm get manifest prototype -n prod \
+  | helmorph convert --release-name prototype --namespace prod --base-values nxs.yaml > values.yaml
+
+# From live cluster objects via kubectl
+kubectl get deploy,svc,ing -n prod -l app.kubernetes.io/instance=prototype -o yaml \
+  | helmorph convert --base-values nxs.yaml > values.yaml
+
+# From explicit stdin ("-") or a manifest file
+helmorph convert - < release.txt > values.yaml
+helmorph convert --base-values nxs.yaml release.yaml > values.yaml
+```
+
+To use a byte-identical OCI mirror of `nxs-universal-chart:3.2.5`, add `--chart-source oci://registry.example.com/charts/nxs-universal-chart:3.2.5`.
+
+## Disable `extraDeploy` fallback (`--strict`)
+
+Pass `--strict` to fail instead of placing unsupported resources or fields under `extraDeploy`:
+
+```sh
+helm get all prototype -n prod \
+  | helmorph convert --strict --base-values nxs.yaml > values.yaml
+```
+
+## Verify generated or edited Helm values
+
+Pass the values file as the positional argument and pipe the reference release via `stdin` (or pass `--reference <file>`):
+
+```sh
+# Pipe helm get all into verify (omitting --reference and --release-name)
+helm get all prototype -n prod \
+  | helmorph verify values.yaml \
+      --base-values nxs.yaml \
+      --base-values nxs-jmx.yaml
+
+# Verify against a file with explicit parameters
+helmorph verify values.yaml \
   --release-name prototype \
-  --base-values common.yaml \
-  --base-values production.yaml \
-  deployment.yaml > values.yaml
-
-./helmorph verify \
-  --release-name prototype \
-  --base-values common.yaml \
-  --base-values production.yaml \
-  --values values.yaml \
-  --reference deployment.yaml
+  --namespace prod \
+  --base-values nxs.yaml \
+  --reference release.yaml
 ```
 
-For example, if both base files set `defaultImageTag`, `production.yaml` wins. The generated `values.yaml` contains the overrides still needed to reproduce `deployment.yaml`. If the base files already reproduce the Deployment with no extra resources, the overlay is `{}`.
-
-The combined render must contain only the reference Deployment. If `common.yaml` defines a `services.api` entry, `convert` can emit `services.api.disabled: true` in the overlay to suppress that Service. When checking a hand-edited overlay, keep any such override that is needed to pass `verify`.
+`verify` exits with code `0` and leaves `stdout` empty on match. On mismatch, it prints the differing resource identity and field path (or missing/unexpected/duplicate resources) to `stderr`. See [exit codes](../reference/README.md#exit-codes).

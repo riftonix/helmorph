@@ -43,11 +43,11 @@ func loadTestChart(t *testing.T) *chart.Chart {
 
 func readBaseline(t *testing.T) *unstructured.Unstructured {
 	t.Helper()
-	baseline, err := ReadSingleDeployment(readTestData(t, "baseline-deployment.yaml"))
-	if err != nil {
-		t.Fatal(err)
+	resources, err := manifest.Decode(readTestData(t, "baseline-deployment.yaml"))
+	if err != nil || len(resources) != 1 {
+		t.Fatalf("decode baseline deployment: len=%d err=%v", len(resources), err)
 	}
-	return baseline
+	return resources[0]
 }
 
 func TestRenderBaseline(t *testing.T) {
