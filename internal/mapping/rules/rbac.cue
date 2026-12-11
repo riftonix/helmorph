@@ -21,10 +21,7 @@ package nxs
 	let _labels = (#StripManagedLabels & {#labels: (#OptMap & {#obj: in.metadata, #k: "labels"}).val}).result
 	let _annotations = (#OptMap & {#obj: in.metadata, #k: "annotations"}).val
 
-	entry: {
-		if _baseDisabled {
-			disabled: false
-		}
+	let _fields = {
 		if len(_labels) > 0 {
 			labels: _labels
 		}
@@ -35,6 +32,13 @@ package nxs
 			if len(v) > 0 {
 				imagePullSecrets: v
 			}
+		}
+	}
+
+	entry: _fields & {
+		// The chart skips empty resource entries.
+		if _baseDisabled || len(_fields) == 0 {
+			disabled: false
 		}
 	}
 }
