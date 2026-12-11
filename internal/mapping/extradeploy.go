@@ -47,7 +47,9 @@ func prepareExtraDeploy(src *unstructured.Unstructured, renderNamespace string) 
 		if fin, ok := meta["finalizers"].([]any); ok && len(fin) == 0 {
 			delete(meta, "finalizers")
 		}
-		if anns, ok := meta["annotations"].(map[string]any); ok {
+		if meta["annotations"] == nil {
+			delete(meta, "annotations")
+		} else if anns, ok := meta["annotations"].(map[string]any); ok {
 			for _, key := range extraDeployRuntimeAnnotations {
 				delete(anns, key)
 			}
