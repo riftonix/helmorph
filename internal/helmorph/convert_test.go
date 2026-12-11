@@ -78,6 +78,33 @@ func TestConvertRejectsEmptyAndMalformedInput(t *testing.T) {
 	}
 }
 
+func TestConvertTaggedDigestImage(t *testing.T) {
+	t.Parallel()
+
+	tag := "1.27.5@sha256:" + strings.Repeat("a", 64)
+	bases := []string{"nginx", "registry.example.com:5000/team/nginx"}
+	for _, image := range bases {
+		t.Run(image, func(t *testing.T) {
+			t.Parallel()
+
+			input := bytes.ReplaceAll(readTestData(t, "baseline-deployment.yaml"), []byte("nginx:1.27.5"), []byte(image+":"+tag))
+			valuesYAML, err := Convert(context.Background(), ocichart.DefaultLoader(), ConvertOptions{
+				Manifest:    input,
+				ReleaseName: testReleaseName,
+				Strict:      true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			values := decodeValues(t, valuesYAML)
+			container, _, err := unstructured.NestedMap(values.Object, "deployments", "web", "containers", "app")
+			if err != nil || container["image"] != image || container["imageTag"] != tag {
+				t.Fatalf("unexpected native container: %#v (err: %v)", container, err)
+			}
+		})
+	}
+}
+
 func TestConvertRejectsUnsupportedDeploymentShape(t *testing.T) {
 	t.Parallel()
 
