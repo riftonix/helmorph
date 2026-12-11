@@ -44,15 +44,26 @@ func prepareExtraDeploy(src *unstructured.Unstructured, renderNamespace string) 
 		for _, f := range extraDeployRuntimeMetadata {
 			delete(meta, f)
 		}
-		if fin, ok := meta["finalizers"].([]any); ok && len(fin) == 0 {
-			delete(meta, "finalizers")
-		}
-		if anns, ok := meta["annotations"].(map[string]any); ok {
-			for _, key := range extraDeployRuntimeAnnotations {
-				delete(anns, key)
+		if rawFin, exists := meta["finalizers"]; exists {
+			if fin, ok := rawFin.([]any); rawFin == nil || (ok && len(fin) == 0) {
+				delete(meta, "finalizers")
 			}
-			if len(anns) == 0 {
+		}
+		if rawAnns, exists := meta["annotations"]; exists {
+			if rawAnns == nil {
 				delete(meta, "annotations")
+			} else if anns, ok := rawAnns.(map[string]any); ok {
+				for _, key := range extraDeployRuntimeAnnotations {
+					delete(anns, key)
+				}
+				if len(anns) == 0 {
+					delete(meta, "annotations")
+				}
+			}
+		}
+		if rawLabels, exists := meta["labels"]; exists {
+			if labels, ok := rawLabels.(map[string]any); rawLabels == nil || (ok && len(labels) == 0) {
+				delete(meta, "labels")
 			}
 		}
 		if rawNS, exists := meta["namespace"]; exists {
