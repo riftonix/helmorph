@@ -10,7 +10,7 @@ import (
 // causes CUE validation to fail so the workload routes to extraDeploy.
 #ContainerInput: close({
 	name:             string & !=""
-	image:            string & =~"^([^@]+/)?[^/:@]+:[^/:@]+(@[A-Za-z][A-Za-z0-9]*([+._-][A-Za-z][A-Za-z0-9]*)*:[0-9a-fA-F]{32,})?$"
+	image:            string & =~"^([^@]+/)?[^/:@]+:[^/:@]+(@[A-Za-z0-9]+([+._-][A-Za-z0-9]+)*:[0-9a-fA-F]{32,})?$"
 	imagePullPolicy?: string
 	stdin?:           bool
 	tty?:             bool
