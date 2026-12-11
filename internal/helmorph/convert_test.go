@@ -53,6 +53,29 @@ func TestConvertBaseline(t *testing.T) {
 	}
 }
 
+func TestConvertBareServiceAccount(t *testing.T) {
+	t.Parallel()
+
+	valuesYAML, err := Convert(context.Background(), ocichart.DefaultLoader(), ConvertOptions{
+		Manifest: []byte(`apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prototype-workload
+  annotations:
+`),
+		ReleaseName: testReleaseName,
+		Strict:      true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	values := decodeValues(t, valuesYAML)
+	disabled, found, err := unstructured.NestedBool(values.Object, "serviceAccount", "workload", "disabled")
+	if err != nil || !found || disabled {
+		t.Fatalf("expected a native enabled ServiceAccount, got %s (err: %v)", valuesYAML, err)
+	}
+}
+
 func TestConvertRejectsEmptyAndMalformedInput(t *testing.T) {
 	t.Parallel()
 
