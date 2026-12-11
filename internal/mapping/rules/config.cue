@@ -32,10 +32,7 @@ import "strings"
 	let _labels = (#StripManagedLabels & {#labels: (#OptMap & {#obj: in.metadata, #k: "labels"}).val}).result
 	let _annotations = (#OptMap & {#obj: in.metadata, #k: "annotations"}).val
 
-	entry: {
-		if _baseDisabled {
-			disabled: false
-		}
+	let _fields = {
 		if len(_labels) > 0 {
 			labels: _labels
 		}
@@ -47,6 +44,13 @@ import "strings"
 		}
 		if len(_binaryData) > 0 {
 			binaryData: _binaryData
+		}
+	}
+
+	entry: _fields & {
+		// The chart skips empty resource entries.
+		if _baseDisabled || len(_fields) == 0 {
+			disabled: false
 		}
 	}
 }
@@ -75,10 +79,7 @@ import "strings"
 	let _stringData = (#OptMap & {#obj: in, #k: "stringData"}).val
 	let _hasData = len(_data) > 0 || len(_stringData) > 0
 
-	entry: {
-		if _baseDisabled {
-			disabled: false
-		}
+	let _fields = {
 		for k, v in in if k == "type" && v != "" && v != "Opaque" {
 			type: v
 		}
@@ -97,6 +98,13 @@ import "strings"
 					"\(k)": v
 				}
 			}
+		}
+	}
+
+	entry: _fields & {
+		// The chart skips empty resource entries.
+		if _baseDisabled || len(_fields) == 0 {
+			disabled: false
 		}
 	}
 }
