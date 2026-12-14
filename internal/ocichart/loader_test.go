@@ -268,6 +268,70 @@ func TestLoadPullFailureAndCancellation(t *testing.T) {
 	}
 }
 
+func TestLoadDeduplicatesConcurrentFetches(t *testing.T) {
+	t.Parallel()
+
+	registryServer := newTestChartRegistry(t)
+	server := httptest.NewTLSServer(registryServer)
+	registryServer.tokenURL = server.URL + "/token"
+	t.Cleanup(server.Close)
+
+	archive := minimalChartArchive(t)
+	expectedDigest := fmt.Sprintf("%x", sha256.Sum256(archive))
+	verify := func(data []byte, reference string) error {
+		if fmt.Sprintf("%x", sha256.Sum256(data)) != expectedDigest {
+			return fmt.Errorf("%w for %q", ErrChartIntegrity, reference)
+		}
+		return nil
+	}
+
+	cacheDir := filepath.Join(t.TempDir(), "charts")
+	source, err := ParseSource("oci://" + strings.TrimPrefix(server.URL, "https://") + "/charts/nxs-universal-chart")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const workers = 12
+	start := make(chan struct{})
+	errs := make(chan error, workers)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			// Use a distinct *Loader per caller, matching ocichart.DefaultLoader().
+			loader := &Loader{
+				CacheDir:       cacheDir,
+				HTTPClient:     server.Client(),
+				VerifyChecksum: verify,
+			}
+			loaded, loadErr := loader.Load(context.Background(), source)
+			if loadErr != nil {
+				errs <- loadErr
+				return
+			}
+			if loaded.Metadata.Name != SupportedChartName || loaded.Metadata.Version != SupportedChartVersion {
+				errs <- fmt.Errorf("unexpected chart metadata: %#v", loaded.Metadata)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+
+	for loadErr := range errs {
+		t.Fatalf("concurrent Load failed: %v", loadErr)
+	}
+	if calls := registryServer.pulls.Load(); calls != 1 {
+		t.Fatalf("expected exactly 1 registry pull across %d concurrent callers, got %d", workers, calls)
+	}
+	entries, err := os.ReadDir(cacheDir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("expected one cached archive in cacheDir, got %d, err %v", len(entries), err)
+	}
+}
+
 type testRegistry struct {
 	handler          http.Handler
 	tokenURL         string
