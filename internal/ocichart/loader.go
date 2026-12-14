@@ -9,10 +9,12 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/renameio/v2"
@@ -36,6 +38,8 @@ var (
 	ErrInvalidSource = errors.New("invalid chart source")
 	// ErrChartIntegrity indicates a failed checksum or archive integrity check.
 	ErrChartIntegrity = errors.New("chart integrity check failed")
+
+	cacheLocks sync.Map // map[string]*sync.Mutex keyed by normalized cachePath
 )
 
 // Source represents a validated OCI chart reference pinned to SupportedChartVersion.
@@ -121,8 +125,27 @@ func DefaultLoader() *Loader {
 	}
 	return &Loader{
 		CacheDir:       dir,
-		HTTPClient:     &http.Client{Transport: retry.NewTransport(nil), Timeout: 30 * time.Second},
+		HTTPClient:     defaultHTTPClient(),
 		VerifyChecksum: VerifyChecksum,
+	}
+}
+
+func defaultHTTPClient() *http.Client {
+	var transport *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport = base.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
+	transport.DialContext = (&net.Dialer{
+		Timeout:   15 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}).DialContext
+	transport.TLSHandshakeTimeout = 15 * time.Second
+	transport.ResponseHeaderTimeout = 30 * time.Second
+	return &http.Client{
+		Transport: retry.NewTransport(transport),
+		Timeout:   90 * time.Second,
 	}
 }
 
@@ -148,16 +171,42 @@ func (l *Loader) Load(ctx context.Context, source Source) (*chart.Chart, error) 
 		cacheDir = DefaultLoader().CacheDir
 	}
 	cachePath := filepath.Join(cacheDir, source.CacheKey()+".tgz")
-	if archive, err := os.ReadFile(cachePath); err == nil {
-		loaded, validateErr := l.validate(archive, ref)
-		if validateErr == nil {
-			return loaded, nil
-		}
-		if !isChartIntegrityError(validateErr) {
-			return nil, validateErr
-		}
-	} else if !errors.Is(err, fs.ErrNotExist) {
+	if loaded, ok, err := l.loadCached(cachePath, ref); err != nil {
 		return nil, err
+	} else if ok {
+		return loaded, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("retrieve chart from %q: %w", ref, err)
+	}
+
+	lockKey := normalizeLockKey(cachePath)
+	mu := cacheMutexFor(lockKey)
+	mu.Lock()
+	defer mu.Unlock()
+
+	if loaded, ok, err := l.loadCached(cachePath, ref); err != nil {
+		return nil, err
+	} else if ok {
+		return loaded, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("retrieve chart from %q: %w", ref, err)
+	}
+
+	unlockFile, err := acquireFileLock(lockKey)
+	if err != nil {
+		return nil, fmt.Errorf("cache chart from %q: %w", ref, err)
+	}
+	defer unlockFile()
+
+	if loaded, ok, err := l.loadCached(cachePath, ref); err != nil {
+		return nil, err
+	} else if ok {
+		return loaded, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("retrieve chart from %q: %w", ref, err)
 	}
 
 	archive, err := l.pull(ctx, ref)
@@ -175,6 +224,36 @@ func (l *Loader) Load(ctx context.Context, source Source) (*chart.Chart, error) 
 		return nil, fmt.Errorf("cache chart from %q: %w", ref, err)
 	}
 	return loaded, nil
+}
+
+func (l *Loader) loadCached(cachePath, ref string) (*chart.Chart, bool, error) {
+	archive, err := os.ReadFile(cachePath)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	loaded, validateErr := l.validate(archive, ref)
+	if validateErr == nil {
+		return loaded, true, nil
+	}
+	if isChartIntegrityError(validateErr) {
+		return nil, false, nil
+	}
+	return nil, false, validateErr
+}
+
+func normalizeLockKey(cachePath string) string {
+	if abs, err := filepath.Abs(cachePath); err == nil {
+		return abs
+	}
+	return filepath.Clean(cachePath)
+}
+
+func cacheMutexFor(key string) *sync.Mutex {
+	muAny, _ := cacheLocks.LoadOrStore(key, &sync.Mutex{})
+	return muAny.(*sync.Mutex)
 }
 
 func (l *Loader) validate(archive []byte, reference string) (*chart.Chart, error) {
