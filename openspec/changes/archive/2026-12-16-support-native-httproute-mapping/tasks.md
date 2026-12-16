@@ -25,12 +25,12 @@
 ## 4. Tests, Fixtures, and Documentation
 
 - [x] 4.1 Update existing `extraDeploy` fallback tests that previously used `HTTPRoute` as an unsupported CRD (`internal/mapping/mapper_test.go`, `internal/helmorph/convert_test.go`, `cmd/helmorph/main_test.go`) to use another unsupported CRD (such as `VMServiceScrape`), while keeping `HTTPRoute` verified natively in multi-resource round-trip tests.
-- [ ] 4.2 Add unit and end-to-end tests in `internal/mapping/mapper_test.go` and `internal/helmorph/convert_test.go` covering:
+- [x] 4.2 Add unit and end-to-end tests in `internal/mapping/mapper_test.go` and `internal/helmorph/convert_test.go` covering:
   - Full `HTTPRoute` spec options (`parentRefs`, `hostnames`, `rules` with `matches`, `filters`, `backendRefs`, `timeouts`, `sessionPersistence`, `retry`) in `--strict` mode.
   - Literal `{{ ... }}` inside `spec` (escaped for `tpl`) and inside `annotations` (unescaped).
   - `gateway.networking.k8s.io/v1beta1`, cross-namespace `HTTPRoute`, bare `HTTPRoute` (`{}` without `disabled`), reserved `__helm_docs_example__` fallback, and coexistence with prefixed `Deployment` without emitting `releasePrefix: "-"`.
   - `--base-values` scenarios: `nuc-native-gateway.enabled: true` pruned when already enabled in base, extraneous base route nullified, entire base subchart disabled with `enabled: false` (no per-route `null`s), and `commonLabels`/`commonAnnotations` subtraction.
-- [ ] 4.3 Run `go test -race ./...`, `go vet ./...`, and update `docs/` to document native `HTTPRoute` (`nuc-native-gateway`) support.
+- [x] 4.3 Run `go test -race ./...`, `go vet ./...`, and update `docs/` to document native `HTTPRoute` (`nuc-native-gateway`) support.
 
 ## Workflow follow-up
 

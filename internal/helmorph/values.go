@@ -108,23 +108,24 @@ func pruneOverlay(loaded *chart.Chart, mergedBase, overlay map[string]any, targe
 		report, err := renderAndVerifySet(loaded, mergeValueMaps(mergedBase, candidate), targets, releaseName, renderNamespace)
 		return err == nil && report.OK()
 	}
-	pruneNode(candidate, candidate, loaded, mergedBase, targets, releaseName, renderNamespace, verify)
+	pruneNode(candidate, candidate, nil, loaded, mergedBase, targets, releaseName, renderNamespace, verify)
 	return candidate
 }
 
-func pruneNode(root, node map[string]any, loaded *chart.Chart, mergedBase map[string]any, targets []*unstructured.Unstructured, releaseName, renderNamespace string, verify func() bool) {
+func pruneNode(root, node map[string]any, path []string, loaded *chart.Chart, mergedBase map[string]any, targets []*unstructured.Unstructured, releaseName, renderNamespace string, verify func() bool) {
 	for _, key := range slices.Sorted(maps.Keys(node)) {
 		val := node[key]
+		keyPath := append(path[:len(path):len(path)], key)
 		if child, isMap := val.(map[string]any); isMap && len(child) > 0 {
 			// Try removing the entire subtree first (for example, when base already
 			// defines the whole workload or container entry).
 			delete(node, key)
-			if verify() && baseCoversRemoval(loaded, mergedBase, root, node, key, val, targets, releaseName, renderNamespace) {
+			if verify() && baseCoversRemoval(loaded, mergedBase, root, node, keyPath, val, targets, releaseName, renderNamespace) {
 				continue
 			}
 			node[key] = val
 
-			pruneNode(root, child, loaded, mergedBase, targets, releaseName, renderNamespace, verify)
+			pruneNode(root, child, keyPath, loaded, mergedBase, targets, releaseName, renderNamespace, verify)
 			if len(child) == 0 {
 				delete(node, key)
 				if !verify() {
@@ -135,17 +136,21 @@ func pruneNode(root, node map[string]any, loaded *chart.Chart, mergedBase map[st
 		}
 
 		delete(node, key)
-		if verify() && baseCoversRemoval(loaded, mergedBase, root, node, key, val, targets, releaseName, renderNamespace) {
+		if verify() && baseCoversRemoval(loaded, mergedBase, root, node, keyPath, val, targets, releaseName, renderNamespace) {
 			continue
 		}
 		node[key] = val
 	}
 }
 
-func baseCoversRemoval(loaded *chart.Chart, mergedBase, root, node map[string]any, key string, removedVal any, targets []*unstructured.Unstructured, releaseName, renderNamespace string) bool {
+func baseCoversRemoval(loaded *chart.Chart, mergedBase, root, node map[string]any, keyPath []string, removedVal any, targets []*unstructured.Unstructured, releaseName, renderNamespace string) bool {
 	if len(mergedBase) == 0 {
 		return false
 	}
+	if nestedKeyExists(mergedBase, keyPath) {
+		return true
+	}
+	key := keyPath[len(keyPath)-1]
 	namespace := renderNamespace
 	if namespace == "" && len(targets) > 0 {
 		namespace = targets[0].GetNamespace()
@@ -161,6 +166,28 @@ func baseCoversRemoval(loaded *chart.Chart, mergedBase, root, node map[string]an
 		return true
 	}
 	return baseExplicitlyProvides(loaded, mergedBase, root, removedVal, releaseName, namespace)
+}
+
+func nestedKeyExists(m map[string]any, path []string) bool {
+	if len(path) == 0 {
+		return false
+	}
+	cur := m
+	for i, part := range path {
+		val, exists := cur[part]
+		if !exists {
+			return false
+		}
+		if i == len(path)-1 {
+			return true
+		}
+		next, ok := val.(map[string]any)
+		if !ok {
+			return false
+		}
+		cur = next
+	}
+	return false
 }
 
 func baseExplicitlyProvides(loaded *chart.Chart, mergedBase, root map[string]any, removedVal any, releaseName, namespace string) bool {

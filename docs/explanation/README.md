@@ -2,7 +2,7 @@
 
 ## Why Helmorph renders the chart
 
-Different values can produce the same Kubernetes manifests. Helmorph uses the embedded Helm v4 renderer as the source of truth: `convert` proposes native `nxs-universal-chart` `3.2.5` values via CUE rules, renders the full chart, and emits `values.yaml` only after verification confirms the rendered resource set matches the input. `verify` runs the exact same render and normalized comparison on values you supply.
+Different values can produce the same Kubernetes manifests. Helmorph uses the embedded Helm v4 renderer (including `Chart.yaml` subchart dependency conditions such as `nuc-native-gateway.enabled`) as the source of truth: `convert` proposes native `nxs-universal-chart` `3.2.5` values via CUE rules, renders the full chart, and emits `values.yaml` only after verification confirms the rendered resource set matches the input. `verify` runs the exact same render and normalized comparison on values you supply.
 
 ## Shared normalization policy
 
