@@ -93,3 +93,74 @@ func TestRenderValidatesSchema(t *testing.T) {
 		t.Fatalf("expected schema diagnostic, got %v", err)
 	}
 }
+
+func TestRenderHonorsSubchartCondition(t *testing.T) {
+	t.Parallel()
+
+	loaded := loadTestChart(t)
+
+	tests := []struct {
+		name      string
+		values    string
+		wantCount int
+	}{
+		{
+			name: "omitted enabled keeps subchart disabled",
+			values: `nuc-native-gateway:
+  httpRoutes:
+    payments-api:
+      spec:
+        hostnames:
+          - api.example.com
+`,
+			wantCount: 0,
+		},
+		{
+			name: "explicit enabled false disables subchart",
+			values: `nuc-native-gateway:
+  enabled: false
+  httpRoutes:
+    payments-api:
+      spec:
+        hostnames:
+          - api.example.com
+`,
+			wantCount: 0,
+		},
+		{
+			name: "explicit enabled true renders subchart HTTPRoute",
+			values: `nuc-native-gateway:
+  enabled: true
+  httpRoutes:
+    payments-api:
+      spec:
+        hostnames:
+          - api.example.com
+`,
+			wantCount: 1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			renderedYAML, err := Render(loaded, []byte(tc.values), testReleaseName, testNamespace)
+			if err != nil {
+				t.Fatalf("Render failed: %v", err)
+			}
+			rendered, err := manifest.Decode(renderedYAML)
+			if err != nil {
+				t.Fatalf("decode rendered YAML: %v", err)
+			}
+			if len(rendered) != tc.wantCount {
+				t.Fatalf("expected %d rendered resources, got %d:\n%s", tc.wantCount, len(rendered), renderedYAML)
+			}
+			if tc.wantCount == 1 {
+				if rendered[0].GetKind() != "HTTPRoute" || rendered[0].GetName() != "payments-api" {
+					t.Fatalf("unexpected rendered resource: %s/%s", rendered[0].GetKind(), rendered[0].GetName())
+				}
+			}
+		})
+	}
+}

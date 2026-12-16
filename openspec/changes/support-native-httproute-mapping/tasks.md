@@ -7,8 +7,8 @@
 
 ## 2. Subchart Dependency Evaluation in Helm Rendering (`internal/helmorph`)
 
-- [ ] 2.1 Update `internal/helmorph/render.go` to shallow-clone the loaded `*chart.Chart` (including `Metadata.Dependencies` and child `Dependencies()` slices) and call `helm.sh/helm/v4/pkg/chart/v2/util.ProcessDependencies` before `common/util.ToRenderValues` and `engine.Render` so `Chart.yaml` subchart conditions (`condition: nuc-native-gateway.enabled`) are honored identically to `helm template` and safely under `t.Parallel()`.
-- [ ] 2.2 Add unit tests in `internal/helmorph/render_test.go` verifying that `nuc-native-gateway.httpRoutes` renders nothing when `nuc-native-gateway.enabled` is omitted or `false`, renders the `HTTPRoute` when `enabled: true`, and remains race-free under concurrent renders (`go test -race`).
+- [x] 2.1 Update `internal/helmorph/render.go` to shallow-clone the loaded `*chart.Chart` (including `Metadata.Dependencies` and child `Dependencies()` slices) and call `helm.sh/helm/v4/pkg/chart/v2/util.ProcessDependencies` before `common/util.ToRenderValues` and `engine.Render` so `Chart.yaml` subchart conditions (`condition: nuc-native-gateway.enabled`) are honored identically to `helm template` and safely under `t.Parallel()`.
+- [x] 2.2 Add unit tests in `internal/helmorph/render_test.go` verifying that `nuc-native-gateway.httpRoutes` renders nothing when `nuc-native-gateway.enabled` is omitted or `false`, renders the `HTTPRoute` when `enabled: true`, and remains race-free under concurrent renders (`go test -race`).
 
 ## 3. Subchart CUE Package Layout & Native `HTTPRoute` Mapping (`internal/mapping`)
 
