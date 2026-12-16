@@ -1217,7 +1217,7 @@ Release prototype installed!
 	}
 
 	values := decodeValues(t, valuesYAML)
-	for _, sec := range []string{"deployments", "services", "ingresses", "hooks", "extraDeploy", "hooksGeneral"} {
+	for _, sec := range []string{"deployments", "services", "ingresses", "hooks", "nuc-native-gateway", "extraDeploy", "hooksGeneral"} {
 		if _, exists := values.Object[sec]; !exists {
 			t.Fatalf("expected section %q in converted values:\n%s", sec, string(valuesYAML))
 		}
@@ -1225,13 +1225,20 @@ Release prototype installed!
 	if _, hasPrefix := values.Object["releasePrefix"]; hasPrefix {
 		t.Fatalf("releasePrefix should be omitted when already '-' in base:\n%s", string(valuesYAML))
 	}
+	gw, _, _ := unstructured.NestedMap(values.Object, "nuc-native-gateway")
+	if gw["enabled"] != true {
+		t.Fatalf("expected nuc-native-gateway.enabled=true:\n%s", string(valuesYAML))
+	}
+	if _, found, _ := unstructured.NestedMap(values.Object, "nuc-native-gateway", "httpRoutes", "prototype"); !found {
+		t.Fatalf("expected HTTPRoute mapped natively under nuc-native-gateway.httpRoutes.prototype:\n%s", string(valuesYAML))
+	}
 	extra := values.Object["extraDeploy"].(map[string]any)
 	if _, hasInactive := extra["crpt-paas-tracing"]; hasInactive {
 		t.Fatalf("inactive conditional crpt-paas-tracing must not be nullified:\n%s", string(valuesYAML))
 	}
-	routeMeta := extra["httproute-prototype"].(map[string]any)["metadata"].(map[string]any)
-	if _, hasNS := routeMeta["namespace"]; hasNS {
-		t.Fatalf("release-scoped HTTPRoute namespace should be stripped: %#v", routeMeta)
+	scrapeMeta := extra["vmservicescrape-prototype"].(map[string]any)["metadata"].(map[string]any)
+	if _, hasNS := scrapeMeta["namespace"]; hasNS {
+		t.Fatalf("release-scoped VMServiceScrape namespace should be stripped: %#v", scrapeMeta)
 	}
 	crossCfgMeta := extra["configmap-cross-ns-cfg-istio-system"].(map[string]any)["metadata"].(map[string]any)
 	if crossCfgMeta["namespace"] != "istio-system" {

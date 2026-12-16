@@ -2,14 +2,6 @@ package nxs
 
 import "list"
 
-// #CommonMetadata accepts cleaned Kubernetes ObjectMeta fields.
-#CommonMetadata: {
-	name:         string & !=""
-	namespace?:   string | null
-	labels?:      {[string]: string} | null
-	annotations?: {[string]: string} | null
-}
-
 // #PodTemplateMeta accepts cleaned PodTemplateSpec metadata.
 #PodTemplateMeta: {
 	name?:        string

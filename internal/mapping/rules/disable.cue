@@ -37,6 +37,18 @@ import "list"
 	"secretEnvsString",
 ]
 
+// Resource collections inside the nuc-native-gateway subchart (suppressed via null).
+#nucNativeGatewayCollections: [
+	"backendTLSPolicies",
+	"gatewayClasses",
+	"gateways",
+	"grpcRoutes",
+	"httpRoutes",
+	"listenerSets",
+	"referenceGrants",
+	"tlsRoutes",
+]
+
 #isDisabled: {
 	#entry: {...}
 	result: [
@@ -51,6 +63,8 @@ import "list"
 	base: {...}
 	// mappedKeys maps section -> resourceKey -> true for resources being emitted natively.
 	mappedKeys: [string]: [string]: bool
+	// mappedSubchartKeys maps subchart -> collection -> resourceKey -> true for subchart resources.
+	mappedSubchartKeys: [string]: [string]: [string]: bool
 	// When filterExtraDeploy is true, only keys listed in activeExtraDeploy are nullified.
 	// When false, all non-null base extraDeploy entries are nullified.
 	filterExtraDeploy:  bool | *false
@@ -99,6 +113,29 @@ import "list"
 			}
 			if (entries & {...}) != _|_ && len(entries) > 0 {
 				"\(section)": null
+			}
+		}
+
+		for subchart, cfg in base if subchart == "nuc-native-gateway" && cfg != null && (cfg & {...}) != _|_ {
+			let _enabled = [for k, v in cfg if k == "enabled" && v == true {true}, false][0]
+			let _mappedSub = [for mk, mv in mappedSubchartKeys if mk == subchart {mv}, {}][0]
+			let _hasMapped = [
+				for _, secMap in _mappedSub for _, isMapped in secMap if isMapped == true {true},
+				false,
+			][0]
+			if _enabled && !_hasMapped {
+				"\(subchart)": enabled: false
+			}
+			if _hasMapped {
+				for col, entries in cfg if list.Contains(#nucNativeGatewayCollections, col) && entries != null && (entries & {...}) != _|_ {
+					let _mappedCol = [for mk, mv in _mappedSub if mk == col {mv}, {}][0]
+					for k, v in entries if v != null && k != "__helm_docs_example__" {
+						let _isMapped = [for mk, mv in _mappedCol if mk == k && mv == true {true}, false][0]
+						if !_isMapped {
+							"\(subchart)": "\(col)": "\(k)": null
+						}
+					}
+				}
 			}
 		}
 	}
