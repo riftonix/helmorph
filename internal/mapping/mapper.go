@@ -522,7 +522,9 @@ func evaluateResourceRule(
 }
 
 func evaluateFormatExtraDeploy(root cue.Value, entries map[string]any) (map[string]any, error) {
-	inst := root.LookupPath(cue.ParsePath("#FormatExtraDeploy")).FillPath(cue.ParsePath("entries"), entries)
+	// FillPath converts Go nil to _, so encode the manifests as concrete data first.
+	encoded := root.Context().Encode(entries, cue.NilIsAny(false))
+	inst := root.LookupPath(cue.ParsePath("#FormatExtraDeploy")).FillPath(cue.ParsePath("entries"), encoded)
 	outVal := inst.LookupPath(cue.ParsePath("output"))
 	if err := outVal.Validate(cue.Concrete(true)); err != nil {
 		return nil, fmt.Errorf("evaluate extraDeploy CUE output: %w", err)

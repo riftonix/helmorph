@@ -1326,6 +1326,55 @@ spec:
 	}
 }
 
+func TestConvertExtraDeployPreservesNestedNull(t *testing.T) {
+	t.Parallel()
+
+	input := []byte(`apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prototype-web
+spec:
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: web
+          image: nginx:1.27.5
+          terminationMessagePolicy: FallbackToLogsOnError
+          env:
+            - name: NULL_VALUE
+              value: null
+            - name: EMPTY_VALUE
+              value: ""
+            - name: OMITTED_VALUE
+`)
+	ctx := context.Background()
+	loader := ocichart.DefaultLoader()
+	values, err := Convert(ctx, loader, ConvertOptions{
+		Manifest:    input,
+		ReleaseName: testReleaseName,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, found, err := unstructured.NestedMap(decodeValues(t, values).Object, "extraDeploy", "deployment-prototype-web")
+	if err != nil || !found {
+		t.Fatalf("expected Deployment in extraDeploy, got %s (err: %v)", values, err)
+	}
+	if err := VerifyValues(ctx, loader, VerifyOptions{
+		Values:      values,
+		Reference:   input,
+		ReleaseName: testReleaseName,
+	}); err != nil {
+		t.Fatalf("verify of fallback against original manifest failed: %v", err)
+	}
+}
+
 func TestConvertHTTPRouteNative(t *testing.T) {
 	t.Parallel()
 
