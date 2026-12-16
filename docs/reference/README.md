@@ -11,7 +11,7 @@ Use `--` for long flags. Run `helmorph --help` or `helmorph <command> --help` to
 
 Both commands use `oci://registry.nixys.ru/nuc/nxs-universal-chart:3.2.5` by default. `SOURCE` selects an OCI repository with an optional `:3.2.5` tag; an omitted tag resolves to `3.2.5`. Local chart archives and the former `--chart` flag are not supported.
 
-The first render anonymously fetches the chart, verifies its archive checksum and metadata, and saves it under `os.UserCacheDir()/helmorph/charts/`. A verified cached archive is reused without registry access. Each resolved OCI source has a separate cache entry.
+The first render anonymously fetches the chart, verifies its archive checksum and metadata, and saves it under `os.UserCacheDir()/helmorph/charts/`. Concurrent downloads for the same cache entry are deduplicated across goroutines and processes so only one registry fetch occurs on a cold cache. A verified cached archive is reused without registry access. Each resolved OCI source has a separate cache entry.
 
 ## Input Formats and Standard Input
 
@@ -35,7 +35,7 @@ On `convert`, omitting the positional path or passing `-` reads manifests from `
 
 - Each `--base-values` takes one YAML file, merged left-to-right before applying the overlay. Additive base defaults under `generic` and `*General` are subtracted from per-resource native mappings, and overlay keys already reproduced by base values are pruned transactionally.
 - Resource keys are derived from `metadata.name` using the effective NXS naming prefix (`releasePrefix`, `nameOverride`, `generic.fullnameOverride`, `generic.nameSuffix`). When `--base-values` does not set `releasePrefix` and input names are unprefixed, `convert` falls back to emitting `releasePrefix: "-"`.
-- Native CUE rules cover `deployments`, `statefulSets`, `daemonSets`, `pods`, `jobs`, `cronJobs`, `hooks`, `services`, `ingresses`, `networkPolicies`, `configMaps`, `secrets`, `hpas`, `pdbs`, `serviceAccount`, `pvcs`, and `pvs`.
+- Native CUE rules cover core NXS sections (`deployments`, `statefulSets`, `daemonSets`, `pods`, `jobs`, `cronJobs`, `hooks`, `services`, `ingresses`, `networkPolicies`, `configMaps`, `secrets`, `hpas`, `pdbs`, `serviceAccount`, `pvcs`, and `pvs`) as well as Gateway API `HTTPRoute` resources (`gateway.networking.k8s.io/v1` and `v1beta1`) mapped under the `nuc-native-gateway` subchart (`nuc-native-gateway.enabled: true` + `nuc-native-gateway.httpRoutes.<name>`).
 - Unsupported kinds/CRDs, unsupported fields, or resources failing render verification automatically fall back to `extraDeploy` (with Go template `{{`/`}}` escaping, release-scoped `metadata.namespace` stripped, and cross-namespace `metadata.namespace` preserved) and are logged to `stderr`. Pass `--strict` to disable `extraDeploy` fallback.
 
 ## Exit Codes

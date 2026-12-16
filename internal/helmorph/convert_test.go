@@ -1326,6 +1326,332 @@ spec:
 	}
 }
 
+func TestConvertHTTPRouteNative(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	loader := ocichart.DefaultLoader()
+
+	t.Run("converts full spec, v1beta1, cross-namespace, template delimiters, and bare HTTPRoute in strict mode", func(t *testing.T) {
+		t.Parallel()
+
+		input := []byte(`apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prototype-web
+  namespace: prod
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: prototype
+      app.kubernetes.io/instance: prototype
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: prototype
+        app.kubernetes.io/instance: prototype
+    spec:
+      containers:
+        - name: app
+          image: nginx:1.27.5
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: payments-api
+  namespace: prod
+  labels:
+    app.kubernetes.io/managed-by: Helm
+    team: payments
+  annotations:
+    expr: "{{ $labels.app }}"
+spec:
+  parentRefs:
+    - name: main-gateway
+      namespace: gateway-system
+      sectionName: https
+  hostnames:
+    - api.example.com
+  rules:
+    - name: v1-payments
+      matches:
+        - path:
+            type: PathPrefix
+            value: /v1/payments
+          headers:
+            - type: Exact
+              name: X-Env
+              value: prod
+          queryParams:
+            - type: Exact
+              name: mode
+              value: live
+          method: POST
+      filters:
+        - type: RequestHeaderModifier
+          requestHeaderModifier:
+            set:
+              - name: X-Expr
+                value: "{{ raw }}"
+        - type: URLRewrite
+          urlRewrite:
+            path:
+              type: ReplacePrefixMatch
+              replacePrefixMatch: /payments
+      backendRefs:
+        - name: payments-svc
+          port: 8080
+          weight: 90
+      timeouts:
+        request: 10s
+        backendRequest: 5s
+      sessionPersistence:
+        sessionName: sid
+        type: Cookie
+      retry:
+        attempts: 3
+        backoff: 200ms
+---
+apiVersion: gateway.networking.k8s.io/v1beta1
+kind: HTTPRoute
+metadata:
+  name: legacy-route
+  namespace: edge-gateway
+spec:
+  hostnames:
+    - legacy.example.com
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: bare-route
+  namespace: prod
+`)
+
+		valuesYAML, err := Convert(ctx, loader, ConvertOptions{
+			Manifest:    input,
+			ReleaseName: testReleaseName,
+			Namespace:   "prod",
+			Strict:      true,
+		})
+		if err != nil {
+			t.Fatalf("strict HTTPRoute Convert failed: %v", err)
+		}
+		values := decodeValues(t, valuesYAML)
+		if _, hasPrefix := values.Object["releasePrefix"]; hasPrefix {
+			t.Fatalf("HTTPRoute must not emit releasePrefix:\n%s", string(valuesYAML))
+		}
+		enabled, found, err := unstructured.NestedBool(values.Object, "nuc-native-gateway", "enabled")
+		if err != nil || !found || !enabled {
+			t.Fatalf("expected nuc-native-gateway.enabled=true:\n%s", string(valuesYAML))
+		}
+		legacy, found, err := unstructured.NestedMap(values.Object, "nuc-native-gateway", "httpRoutes", "legacy-route")
+		if err != nil || !found || legacy["apiVersion"] != "gateway.networking.k8s.io/v1beta1" || legacy["namespace"] != "edge-gateway" {
+			t.Fatalf("unexpected legacy-route mapping: %#v (err: %v)", legacy, err)
+		}
+		bare, found, err := unstructured.NestedMap(values.Object, "nuc-native-gateway", "httpRoutes", "bare-route")
+		if err != nil || !found || len(bare) != 0 {
+			t.Fatalf("expected bare-route to be empty map without disabled, got %#v (err: %v)", bare, err)
+		}
+
+		if err := VerifyValues(ctx, loader, VerifyOptions{
+			Values:      valuesYAML,
+			Reference:   input,
+			ReleaseName: testReleaseName,
+			Namespace:   "prod",
+		}); err != nil {
+			t.Fatalf("VerifyValues failed: %v\nvalues:\n%s", err, string(valuesYAML))
+		}
+	})
+
+	t.Run("routes reserved __helm_docs_example__ HTTPRoute to extraDeploy", func(t *testing.T) {
+		t.Parallel()
+
+		input := []byte(`apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: __helm_docs_example__
+  namespace: prod
+spec:
+  hostnames:
+    - docs.example.com
+`)
+		valuesYAML, err := Convert(ctx, loader, ConvertOptions{
+			Manifest:    input,
+			ReleaseName: testReleaseName,
+			Namespace:   "prod",
+		})
+		if err != nil {
+			t.Fatalf("Convert failed: %v", err)
+		}
+		values := decodeValues(t, valuesYAML)
+		if _, hasGW := values.Object["nuc-native-gateway"]; hasGW {
+			t.Fatalf("must not emit nuc-native-gateway for reserved name:\n%s", string(valuesYAML))
+		}
+		if _, hasExtra := values.Object["extraDeploy"]; !hasExtra {
+			t.Fatalf("expected extraDeploy fallback:\n%s", string(valuesYAML))
+		}
+	})
+
+	t.Run("prunes base enabled and matching route while nullifying only extraneous base route", func(t *testing.T) {
+		t.Parallel()
+
+		base := []byte(`nuc-native-gateway:
+  enabled: true
+  commonLabels:
+    shared: "yes"
+  commonAnnotations:
+    shared-ann: base
+  httpRoutes:
+    route-a:
+      spec:
+        hostnames:
+          - a.example.com
+    route-b:
+      spec:
+        hostnames:
+          - b.example.com
+`)
+		input := []byte(`apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: route-a
+  namespace: prod
+  labels:
+    shared: "yes"
+  annotations:
+    shared-ann: base
+spec:
+  hostnames:
+    - a.example.com
+`)
+		valuesYAML, err := Convert(ctx, loader, ConvertOptions{
+			Manifest:    input,
+			ReleaseName: testReleaseName,
+			Namespace:   "prod",
+			BaseValues:  [][]byte{base},
+			Strict:      true,
+		})
+		if err != nil {
+			t.Fatalf("Convert failed: %v", err)
+		}
+		values := decodeValues(t, valuesYAML)
+		gw, found, err := unstructured.NestedMap(values.Object, "nuc-native-gateway")
+		if err != nil || !found {
+			t.Fatalf("missing nuc-native-gateway overlay:\n%s", string(valuesYAML))
+		}
+		if _, hasEnabled := gw["enabled"]; hasEnabled {
+			t.Fatalf("expected enabled: true to be pruned when base enables subchart:\n%s", string(valuesYAML))
+		}
+		routes := gw["httpRoutes"].(map[string]any)
+		if _, hasA := routes["route-a"]; hasA {
+			t.Fatalf("expected matching route-a to be pruned:\n%s", string(valuesYAML))
+		}
+		if val, exists := routes["route-b"]; !exists || val != nil {
+			t.Fatalf("expected only route-b: null, got:\n%s", string(valuesYAML))
+		}
+		if err := VerifyValues(ctx, loader, VerifyOptions{
+			BaseValues:  [][]byte{base},
+			Values:      valuesYAML,
+			Reference:   input,
+			ReleaseName: testReleaseName,
+			Namespace:   "prod",
+		}); err != nil {
+			t.Fatalf("VerifyValues failed: %v", err)
+		}
+	})
+
+	t.Run("disables unused base nuc-native-gateway without per-route nulls", func(t *testing.T) {
+		t.Parallel()
+
+		base := []byte(`defaultImage: nginx
+defaultImageTag: "1.27.5"
+nuc-native-gateway:
+  enabled: true
+  httpRoutes:
+    route-a:
+      spec:
+        hostnames: [a.example.com]
+    route-b:
+      spec:
+        hostnames: [b.example.com]
+`)
+		input := readTestData(t, "baseline-deployment.yaml")
+		valuesYAML, err := Convert(ctx, loader, ConvertOptions{
+			Manifest:    input,
+			ReleaseName: testReleaseName,
+			BaseValues:  [][]byte{base},
+			Strict:      true,
+		})
+		if err != nil {
+			t.Fatalf("Convert failed: %v", err)
+		}
+		values := decodeValues(t, valuesYAML)
+		gw, found, err := unstructured.NestedMap(values.Object, "nuc-native-gateway")
+		if err != nil || !found || gw["enabled"] != false || len(gw) != 1 {
+			t.Fatalf("expected only nuc-native-gateway.enabled=false:\n%s", string(valuesYAML))
+		}
+		if err := VerifyValues(ctx, loader, VerifyOptions{
+			BaseValues:  [][]byte{base},
+			Values:      valuesYAML,
+			Reference:   input,
+			ReleaseName: testReleaseName,
+		}); err != nil {
+			t.Fatalf("VerifyValues failed: %v", err)
+		}
+	})
+
+	t.Run("keeps enabled true and nullifies dormant base route when awakening disabled subchart", func(t *testing.T) {
+		t.Parallel()
+
+		base := []byte(`nuc-native-gateway:
+  enabled: false
+  httpRoutes:
+    dormant:
+      spec:
+        hostnames: [old.example.com]
+`)
+		input := []byte(`apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: active
+  namespace: prod
+spec:
+  hostnames:
+    - active.example.com
+`)
+		valuesYAML, err := Convert(ctx, loader, ConvertOptions{
+			Manifest:    input,
+			ReleaseName: testReleaseName,
+			Namespace:   "prod",
+			BaseValues:  [][]byte{base},
+			Strict:      true,
+		})
+		if err != nil {
+			t.Fatalf("Convert failed: %v", err)
+		}
+		values := decodeValues(t, valuesYAML)
+		gw, found, err := unstructured.NestedMap(values.Object, "nuc-native-gateway")
+		if err != nil || !found || gw["enabled"] != true {
+			t.Fatalf("expected nuc-native-gateway.enabled=true retained:\n%s", string(valuesYAML))
+		}
+		routes := gw["httpRoutes"].(map[string]any)
+		if val, exists := routes["dormant"]; !exists || val != nil {
+			t.Fatalf("expected dormant base route nullified:\n%s", string(valuesYAML))
+		}
+		if err := VerifyValues(ctx, loader, VerifyOptions{
+			BaseValues:  [][]byte{base},
+			Values:      valuesYAML,
+			Reference:   input,
+			ReleaseName: testReleaseName,
+			Namespace:   "prod",
+		}); err != nil {
+			t.Fatalf("VerifyValues failed: %v", err)
+		}
+	})
+}
+
 func TestInternalHelmorphHasNoCUEImports(t *testing.T) {
 	t.Parallel()
 

@@ -40,12 +40,17 @@ The system SHALL fetch a missing chart archive from the selected OCI source over
 - **THEN** it exits with a nonzero code, reports an integrity error on `stderr`, leaves `stdout` empty, and does not cache or render the downloaded archive
 
 ### Requirement: Reuse the verified local chart archive
-The system SHALL use a persistent per-user cache shared by `convert` and `verify`. For the same resolved OCI source, the system SHALL reuse a verified archive without contacting the registry. The system SHALL treat a corrupt cached archive as a miss and SHALL prevent interrupted or concurrent downloads from exposing a partial archive as a valid cached entry.
+The system SHALL share a persistent per-user cache across `convert` and `verify`, reusing verified archives without contacting the registry. On a cache miss or corrupt archive, it SHALL deduplicate concurrent downloads per cache path across goroutines and processes so only one registry fetch occurs, while preventing partial archives from being exposed as valid entries.
 
 #### Scenario: Verify offline after converting online
 - **GIVEN** conversion populated a valid archive for a source
 - **WHEN** verification needs the chart under the same user and selects the same resolved source, even from a different working directory with the registry unreachable
 - **THEN** it renders with the cached archive without making a registry request
+
+#### Scenario: Deduplicate concurrent cold-cache fetches across callers
+- **GIVEN** an empty chart cache and multiple concurrent `Loader.Load` calls (including separate `*Loader` instances or parallel processes) targeting the same resolved OCI source
+- **WHEN** all callers request the chart simultaneously
+- **THEN** only one registry pull is executed, the verified archive is written atomically to the cache, and all callers succeed using that cached archive
 
 #### Scenario: Select a different source with a warm cache
 - **GIVEN** the default source is cached and the explicitly selected mirror is not
