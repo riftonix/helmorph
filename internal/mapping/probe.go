@@ -48,7 +48,11 @@ func BaseProbeSpecs(base map[string]any, resources []*unstructured.Unstructured)
 		if r == nil {
 			continue
 		}
-		sec := sectionForRule(ruleForResource(r))
+		rule := ruleForResource(r)
+		if rule.subchart != "" {
+			continue
+		}
+		sec := rule.section
 		if _, isWorkload := workloadGeneralSection[sec]; !isWorkload {
 			continue
 		}
@@ -77,7 +81,7 @@ func buildWorkloadProbeOverlay(base map[string]any, section string) map[string]a
 	loaded := compiledRules()
 	var disableMap map[string]any
 	if loaded.err == nil {
-		disableMap, _ = evaluateDisableBase(loaded.val, base, map[string]map[string]bool{}, nil)
+		disableMap, _ = evaluateDisableBase(loaded.root, base, map[string]map[string]bool{}, nil, nil)
 	}
 	cueMu.Unlock()
 
@@ -223,9 +227,9 @@ func ExtraDeployProbeSpecs(base map[string]any) []ExtraDeployProbeSpec {
 	specs := make([]ExtraDeployProbeSpec, 0, len(keys))
 	for _, key := range keys {
 		cueMu.Lock()
-		disableMap, err := evaluateDisableBase(loaded.val, base, map[string]map[string]bool{
+		disableMap, err := evaluateDisableBase(loaded.root, base, map[string]map[string]bool{
 			"extraDeploy": {key: true},
-		}, nil)
+		}, nil, nil)
 		cueMu.Unlock()
 		if err != nil {
 			continue

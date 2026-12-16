@@ -384,16 +384,16 @@ func TestMapResourcesUnprefixedFallbackAndExtraDeploy(t *testing.T) {
 	t.Parallel()
 
 	dep := makeDeployment("web", 2, "app", "nginx:1.27.5")
-	httpRoute := &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "gateway.networking.k8s.io/v1",
-		"kind":       "HTTPRoute",
+	vmScrape := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "operator.victoriametrics.com/v1beta1",
+		"kind":       "VMServiceScrape",
 		"metadata": map[string]any{
 			"name":        "web",
 			"namespace":   "prod",
 			"uid":         "strip-me",
 			"annotations": map[string]any{"expr": "{{ $labels.app }}"},
 		},
-		"spec": map[string]any{"hostnames": []any{"web.example.com"}},
+		"spec": map[string]any{"endpoints": []any{map[string]any{"port": "metrics"}}},
 	}}
 	crossNS := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "monitoring.coreos.com/v1",
@@ -408,7 +408,7 @@ func TestMapResourcesUnprefixedFallbackAndExtraDeploy(t *testing.T) {
 	hostNetDep.SetNamespace("prod")
 	_ = unstructured.SetNestedField(hostNetDep.Object, true, "spec", "template", "spec", "hostNetwork")
 
-	res, err := MapResources([]*unstructured.Unstructured{dep, httpRoute, crossNS, hostNetDep}, MapOptions{
+	res, err := MapResources([]*unstructured.Unstructured{dep, vmScrape, crossNS, hostNetDep}, MapOptions{
 		ReleaseName:     "prototype",
 		RenderNamespace: "prod",
 		Base: map[string]any{
@@ -433,15 +433,15 @@ func TestMapResourcesUnprefixedFallbackAndExtraDeploy(t *testing.T) {
 	if _, exists := extra["inactive-cond"]; exists {
 		t.Fatalf("inactive conditional base extraDeploy must not be nullified: %#v", extra)
 	}
-	routeObj := extra["httproute-web"].(map[string]any)
-	routeMeta := routeObj["metadata"].(map[string]any)
-	if _, hasNS := routeMeta["namespace"]; hasNS {
-		t.Fatalf("release-scoped extraDeploy namespace should be stripped: %#v", routeMeta)
+	scrapeObj := extra["vmservicescrape-web"].(map[string]any)
+	scrapeMeta := scrapeObj["metadata"].(map[string]any)
+	if _, hasNS := scrapeMeta["namespace"]; hasNS {
+		t.Fatalf("release-scoped extraDeploy namespace should be stripped: %#v", scrapeMeta)
 	}
-	if _, hasUID := routeMeta["uid"]; hasUID {
-		t.Fatalf("runtime uid should be stripped from extraDeploy: %#v", routeMeta)
+	if _, hasUID := scrapeMeta["uid"]; hasUID {
+		t.Fatalf("runtime uid should be stripped from extraDeploy: %#v", scrapeMeta)
 	}
-	gotExpr := routeMeta["annotations"].(map[string]any)["expr"].(string)
+	gotExpr := scrapeMeta["annotations"].(map[string]any)["expr"].(string)
 	if gotExpr != `{{ "{{" }} $labels.app {{ "}}" }}` {
 		t.Fatalf("expected escaped template expression, got %q", gotExpr)
 	}
@@ -768,4 +768,203 @@ func TestMapResourcesAllNativeResourceKinds(t *testing.T) {
 	if v, exists := gen["hookAnnotations"]; !exists || v != nil {
 		t.Fatalf("expected generic.hookAnnotations=null for non-hook ConfigMap/Secret, got %#v", gen)
 	}
+}
+
+func TestMapResourcesHTTPRouteNativeAndBaseDisablement(t *testing.T) {
+	t.Parallel()
+
+	t.Run("maps full HTTPRoute natively without triggering releasePrefix fallback", func(t *testing.T) {
+		t.Parallel()
+
+		dep := makeDeployment("prototype-web", 2, "app", "nginx:1.27.5")
+		route := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "gateway.networking.k8s.io/v1",
+			"kind":       "HTTPRoute",
+			"metadata": map[string]any{
+				"name":      "payments-api",
+				"namespace": "prod",
+				"labels": map[string]any{
+					"app.kubernetes.io/managed-by": "Helm",
+					"shared":                       "yes",
+					"team":                         "payments",
+				},
+				"annotations": map[string]any{
+					"shared-ann": "base",
+					"expr":       "{{ $labels.app }}",
+				},
+			},
+			"spec": map[string]any{
+				"parentRefs": []any{map[string]any{"name": "main-gateway", "namespace": "gateway-system"}},
+				"hostnames":  []any{"api.example.com"},
+				"rules": []any{map[string]any{
+					"filters": []any{map[string]any{
+						"type": "RequestHeaderModifier",
+						"requestHeaderModifier": map[string]any{
+							"set": []any{map[string]any{"name": "X-Expr", "value": "{{ raw }}"}},
+						},
+					}},
+					"backendRefs": []any{map[string]any{"name": "payments-svc", "port": int64(8080)}},
+				}},
+			},
+		}}
+		crossNSBeta := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "gateway.networking.k8s.io/v1beta1",
+			"kind":       "HTTPRoute",
+			"metadata": map[string]any{
+				"name":      "legacy-route",
+				"namespace": "edge-gateway",
+			},
+			"spec": map[string]any{"hostnames": []any{"legacy.example.com"}},
+		}}
+		bare := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "gateway.networking.k8s.io/v1",
+			"kind":       "HTTPRoute",
+			"metadata":   map[string]any{"name": "bare-route", "namespace": "prod"},
+		}}
+
+		res, err := MapResources([]*unstructured.Unstructured{dep, route, crossNSBeta, bare}, MapOptions{
+			ReleaseName:     "prototype",
+			RenderNamespace: "prod",
+			Strict:          true,
+			Base: map[string]any{
+				"nuc-native-gateway": map[string]any{
+					"commonLabels":      map[string]any{"shared": "yes"},
+					"commonAnnotations": map[string]any{"shared-ann": "base"},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("MapResources failed: %v", err)
+		}
+		if _, hasPrefix := res.Overlay["releasePrefix"]; hasPrefix {
+			t.Fatalf("HTTPRoute must not trigger releasePrefix fallback: %#v", res.Overlay)
+		}
+		gw := res.Overlay["nuc-native-gateway"].(map[string]any)
+		if gw["enabled"] != true {
+			t.Fatalf("expected nuc-native-gateway.enabled=true, got %#v", gw)
+		}
+		routes := gw["httpRoutes"].(map[string]any)
+
+		pay := routes["payments-api"].(map[string]any)
+		if _, hasNS := pay["namespace"]; hasNS {
+			t.Fatalf("release-scoped HTTPRoute namespace should be omitted: %#v", pay)
+		}
+		if _, hasAPI := pay["apiVersion"]; hasAPI {
+			t.Fatalf("default v1 apiVersion should be omitted: %#v", pay)
+		}
+		if !reflect.DeepEqual(pay["labels"], map[string]any{"team": "payments"}) {
+			t.Fatalf("expected managed and common labels stripped, got %#v", pay["labels"])
+		}
+		if !reflect.DeepEqual(pay["annotations"], map[string]any{"expr": "{{ $labels.app }}"}) {
+			t.Fatalf("expected common annotations stripped and literal annotation unescaped, got %#v", pay["annotations"])
+		}
+		filters := pay["spec"].(map[string]any)["rules"].([]any)[0].(map[string]any)["filters"].([]any)
+		gotVal := filters[0].(map[string]any)["requestHeaderModifier"].(map[string]any)["set"].([]any)[0].(map[string]any)["value"]
+		if gotVal != `{{ "{{" }} raw {{ "}}" }}` {
+			t.Fatalf("expected spec template delimiter escaping, got %q", gotVal)
+		}
+
+		legacy := routes["legacy-route"].(map[string]any)
+		if legacy["apiVersion"] != "gateway.networking.k8s.io/v1beta1" || legacy["namespace"] != "edge-gateway" {
+			t.Fatalf("expected v1beta1 and cross-namespace preserved, got %#v", legacy)
+		}
+
+		bareEntry := routes["bare-route"].(map[string]any)
+		if len(bareEntry) != 0 {
+			t.Fatalf("expected bare HTTPRoute entry to be empty map without disabled, got %#v", bareEntry)
+		}
+	})
+
+	t.Run("routes reserved __helm_docs_example__ HTTPRoute to extraDeploy", func(t *testing.T) {
+		t.Parallel()
+
+		reserved := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "gateway.networking.k8s.io/v1",
+			"kind":       "HTTPRoute",
+			"metadata":   map[string]any{"name": "__helm_docs_example__"},
+			"spec":       map[string]any{"hostnames": []any{"docs.example.com"}},
+		}}
+		res, err := MapResources([]*unstructured.Unstructured{reserved}, MapOptions{ReleaseName: "prototype"})
+		if err != nil {
+			t.Fatalf("MapResources failed: %v", err)
+		}
+		if len(res.Decisions) != 1 || !res.Decisions[0].IsFallback {
+			t.Fatalf("expected reserved name to fall back to extraDeploy, got %#v", res.Decisions)
+		}
+		if _, hasGW := res.Overlay["nuc-native-gateway"]; hasGW {
+			t.Fatalf("must not emit nuc-native-gateway for fallback HTTPRoute: %#v", res.Overlay)
+		}
+	})
+
+	t.Run("disables unused enabled base nuc-native-gateway without per-route nulls", func(t *testing.T) {
+		t.Parallel()
+
+		dep := makeDeployment("prototype-web", 1, "app", "nginx:1.27.5")
+		res, err := MapResources([]*unstructured.Unstructured{dep}, MapOptions{
+			ReleaseName: "prototype",
+			Base: map[string]any{
+				"nuc-native-gateway": map[string]any{
+					"enabled": true,
+					"httpRoutes": map[string]any{
+						"route-a": map[string]any{"spec": map[string]any{"hostnames": []any{"a.example.com"}}},
+						"route-b": map[string]any{"spec": map[string]any{"hostnames": []any{"b.example.com"}}},
+					},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("MapResources failed: %v", err)
+		}
+		gw := res.Overlay["nuc-native-gateway"].(map[string]any)
+		if !reflect.DeepEqual(gw, map[string]any{"enabled": false}) {
+			t.Fatalf("expected only nuc-native-gateway.enabled=false, got %#v", gw)
+		}
+	})
+
+	t.Run("nullifies only extraneous base routes when subchart is active or awakened", func(t *testing.T) {
+		t.Parallel()
+
+		routeA := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "gateway.networking.k8s.io/v1",
+			"kind":       "HTTPRoute",
+			"metadata":   map[string]any{"name": "route-a"},
+			"spec":       map[string]any{"hostnames": []any{"a.example.com"}},
+		}}
+		for _, baseEnabled := range []bool{true, false} {
+			res, err := MapResources([]*unstructured.Unstructured{routeA}, MapOptions{
+				ReleaseName: "prototype",
+				Base: map[string]any{
+					"nuc-native-gateway": map[string]any{
+						"enabled": baseEnabled,
+						"httpRoutes": map[string]any{
+							"__helm_docs_example__": map[string]any{"spec": map[string]any{}},
+							"route-a":               map[string]any{"spec": map[string]any{"hostnames": []any{"a.example.com"}}},
+							"route-b":               map[string]any{"spec": map[string]any{"hostnames": []any{"b.example.com"}}},
+						},
+						"gateways": map[string]any{
+							"extra-gw": map[string]any{"spec": map[string]any{}},
+						},
+					},
+				},
+			})
+			if err != nil {
+				t.Fatalf("MapResources (baseEnabled=%v) failed: %v", baseEnabled, err)
+			}
+			gw := res.Overlay["nuc-native-gateway"].(map[string]any)
+			routes := gw["httpRoutes"].(map[string]any)
+			if _, hasA := routes["route-a"].(map[string]any); !hasA {
+				t.Fatalf("expected mapped route-a preserved, got %#v", routes)
+			}
+			if val, exists := routes["route-b"]; !exists || val != nil {
+				t.Fatalf("expected extraneous route-b: null, got %#v", routes)
+			}
+			if _, hasDoc := routes["__helm_docs_example__"]; hasDoc {
+				t.Fatalf("must not nullify __helm_docs_example__: %#v", routes)
+			}
+			gws := gw["gateways"].(map[string]any)
+			if val, exists := gws["extra-gw"]; !exists || val != nil {
+				t.Fatalf("expected extraneous gateways.extra-gw: null, got %#v", gws)
+			}
+		}
+	})
 }

@@ -12,19 +12,19 @@
 
 ## 3. Subchart CUE Package Layout & Native `HTTPRoute` Mapping (`internal/mapping`)
 
-- [ ] 3.1 Move shared `#CommonMetadata` from `internal/mapping/rules/workloads.cue` to `internal/mapping/rules/context.cue` and update `internal/mapping/mapper.go` (`loadRulesPackage`) to embed `rules` recursively (`//go:embed rules`) and load both `.` (`package nxs`) and `./subcharts/...` CUE packages into a package map without circular imports.
-- [ ] 3.2 Create `internal/mapping/rules/subcharts/nuc_native_gateway/httproute.cue` (`package nuc_native_gateway`, importing `"helmorph.local/nxs"`) implementing `#MapHTTPRoute` for `gateway.networking.k8s.io/v1` and `gateway.networking.k8s.io/v1beta1` with Option B `spec?: {...}` passthrough, literal `metadata.name` key (rejecting reserved `"__helm_docs_example__"`), cross-namespace `namespace` mapping, `apiVersion` override against `base.nuc-native-gateway.apiVersions.httpRoute`, and subtraction of managed labels plus matching `commonLabels`/`commonAnnotations`.
-- [ ] 3.3 Update `internal/mapping/mapper.go` to support subchart rules:
+- [x] 3.1 Move shared `#CommonMetadata` from `internal/mapping/rules/workloads.cue` to `internal/mapping/rules/context.cue` and update `internal/mapping/mapper.go` (`loadRulesPackage`) to embed `rules` recursively (`//go:embed rules`) and load both `.` (`package nxs`) and `./subcharts/...` CUE packages into a package map without circular imports.
+- [x] 3.2 Create `internal/mapping/rules/subcharts/nuc_native_gateway/httproute.cue` (`package nuc_native_gateway`, importing `"helmorph.local/nxs"`) implementing `#MapHTTPRoute` for `gateway.networking.k8s.io/v1` and `gateway.networking.k8s.io/v1beta1` with Option B `spec?: {...}` passthrough, literal `metadata.name` key (rejecting reserved `"__helm_docs_example__"`), cross-namespace `namespace` mapping, `apiVersion` override against `base.nuc-native-gateway.apiVersions.httpRoute`, and subtraction of managed labels plus matching `commonLabels`/`commonAnnotations`.
+- [x] 3.3 Update `internal/mapping/mapper.go` to support subchart rules:
   - Route `HTTPRoute` (`gateway.networking.k8s.io/v1` and `v1beta1`) to `#MapHTTPRoute`.
   - Write subchart entries to `overlay[subchart][section][entryKey]` and set `overlay[subchart]["enabled"] = true`.
   - Escape `{{` and `}}` recursively inside `entry["spec"]` using `escapeHelmTemplates` (leaving `labels`/`annotations` unescaped).
   - Exclude literal-name subchart rules from `useUnprefixed` (`releasePrefix: "-"`) detection.
   - Make `mergeOverlay` recursive so subchart entries merge cleanly with `#DisableBase` output.
-- [ ] 3.4 Extend `internal/mapping/rules/disable.cue` (`#DisableBase`) with `mappedSubchartKeys` to handle `nuc-native-gateway` in `--base-values`: emit `nuc-native-gateway.enabled: false` when no target resources use the subchart, or emit `null` only for extraneous base entries across `nuc-native-gateway` collections when the subchart stays enabled.
+- [x] 3.4 Extend `internal/mapping/rules/disable.cue` (`#DisableBase`) with `mappedSubchartKeys` to handle `nuc-native-gateway` in `--base-values`: emit `nuc-native-gateway.enabled: false` when no target resources use the subchart, or emit `null` only for extraneous base entries across `nuc-native-gateway` collections when the subchart stays enabled.
 
 ## 4. Tests, Fixtures, and Documentation
 
-- [ ] 4.1 Update existing `extraDeploy` fallback tests that previously used `HTTPRoute` as an unsupported CRD (`internal/mapping/mapper_test.go`, `internal/helmorph/convert_test.go`, `cmd/helmorph/main_test.go`) to use another unsupported CRD (such as `VMServiceScrape`), while keeping `HTTPRoute` verified natively in multi-resource round-trip tests.
+- [x] 4.1 Update existing `extraDeploy` fallback tests that previously used `HTTPRoute` as an unsupported CRD (`internal/mapping/mapper_test.go`, `internal/helmorph/convert_test.go`, `cmd/helmorph/main_test.go`) to use another unsupported CRD (such as `VMServiceScrape`), while keeping `HTTPRoute` verified natively in multi-resource round-trip tests.
 - [ ] 4.2 Add unit and end-to-end tests in `internal/mapping/mapper_test.go` and `internal/helmorph/convert_test.go` covering:
   - Full `HTTPRoute` spec options (`parentRefs`, `hostnames`, `rules` with `matches`, `filters`, `backendRefs`, `timeouts`, `sessionPersistence`, `retry`) in `--strict` mode.
   - Literal `{{ ... }}` inside `spec` (escaped for `tpl`) and inside `annotations` (unescaped).

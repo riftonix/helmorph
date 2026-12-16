@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"maps"
 	"path"
 	"strings"
 	"sync"
@@ -17,12 +16,13 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
-//go:embed rules/*.cue
+//go:embed rules
 var embeddedRules embed.FS
 
 type loadedProgram struct {
-	val cue.Value
-	err error
+	root     cue.Value
+	packages map[string]cue.Value
+	err      error
 }
 
 var (
@@ -61,41 +61,57 @@ type MapResult struct {
 func loadRulesPackage() loadedProgram {
 	const virtualRoot = "/nxs-rules"
 
-	entries, err := fs.ReadDir(embeddedRules, "rules")
+	overlay := map[string]load.Source{
+		path.Join(virtualRoot, "cue.mod", "module.cue"): load.FromString("module: \"helmorph.local/nxs\"\nlanguage: version: \"v0.16.0\"\n"),
+	}
+	err := fs.WalkDir(embeddedRules, "rules", func(entryPath string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() || !strings.HasSuffix(entryPath, ".cue") {
+			return nil
+		}
+		data, err := embeddedRules.ReadFile(entryPath)
+		if err != nil {
+			return fmt.Errorf("read embedded rule %q: %w", entryPath, err)
+		}
+		relPath := strings.TrimPrefix(entryPath, "rules/")
+		overlay[path.Join(virtualRoot, relPath)] = load.FromBytes(data)
+		return nil
+	})
 	if err != nil {
 		return loadedProgram{err: fmt.Errorf("read embedded CUE rules: %w", err)}
 	}
-	overlay := make(map[string]load.Source, len(entries)+1)
-	overlay[path.Join(virtualRoot, "cue.mod", "module.cue")] = load.FromString("module: \"helmorph.local/nxs\"\nlanguage: version: \"v0.16.0\"\n")
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		data, err := embeddedRules.ReadFile(path.Join("rules", entry.Name()))
-		if err != nil {
-			return loadedProgram{err: fmt.Errorf("read embedded rule %q: %w", entry.Name(), err)}
-		}
-		overlay[path.Join(virtualRoot, entry.Name())] = load.FromBytes(data)
-	}
 
-	instances := load.Instances([]string{"."}, &load.Config{
+	instances := load.Instances([]string{".", "./subcharts/..."}, &load.Config{
 		Dir:        virtualRoot,
 		ModuleRoot: virtualRoot,
 		Overlay:    overlay,
 	})
-	if len(instances) != 1 {
-		return loadedProgram{err: fmt.Errorf("expected 1 CUE package instance, got %d", len(instances))}
-	}
-	if err := instances[0].Err; err != nil {
-		return loadedProgram{err: fmt.Errorf("load embedded CUE rules: %w", err)}
+	if len(instances) == 0 {
+		return loadedProgram{err: errors.New("expected at least 1 CUE package instance, got 0")}
 	}
 
 	cueCtx := cuecontext.New()
-	val := cueCtx.BuildInstance(instances[0])
-	if err := val.Err(); err != nil {
-		return loadedProgram{err: fmt.Errorf("compile embedded CUE rules: %w", err)}
+	packages := make(map[string]cue.Value, len(instances))
+	for _, inst := range instances {
+		if err := inst.Err; err != nil {
+			return loadedProgram{err: fmt.Errorf("load embedded CUE rules (%s): %w", inst.Dir, err)}
+		}
+		val := cueCtx.BuildInstance(inst)
+		if err := val.Err(); err != nil {
+			return loadedProgram{err: fmt.Errorf("compile embedded CUE rules (%s): %w", inst.Dir, err)}
+		}
+		pkgKey := strings.TrimPrefix(path.Clean(inst.Dir), virtualRoot)
+		pkgKey = strings.TrimPrefix(pkgKey, "/")
+		packages[pkgKey] = val
 	}
-	return loadedProgram{val: val}
+
+	root, ok := packages[""]
+	if !ok {
+		return loadedProgram{err: errors.New("missing root nxs CUE package")}
+	}
+	return loadedProgram{root: root, packages: packages}
 }
 
 // MapDeployment maps one apps/v1 Deployment into an NXS overlay values map.
@@ -155,7 +171,7 @@ func MapResources(resources []*unstructured.Unstructured, opts MapOptions) (*Map
 
 	// Determine global selector mode and unprefixed fallback.
 	useDefaultSelectors, emitDisableDefaultSelectors := resolveSelectorMode(pairs, opts.ForceExtraDeploy, base)
-	defaultPrefix, err := evaluatePrefix(loaded.val, map[string]any{
+	defaultPrefix, err := evaluatePrefix(loaded.root, map[string]any{
 		"releaseName":              opts.ReleaseName,
 		"base":                     base,
 		"useUnprefixedFallback":    false,
@@ -168,7 +184,7 @@ func MapResources(resources []*unstructured.Unstructured, opts MapOptions) (*Map
 	useUnprefixed := false
 	if !opts.DisableUnprefixedFallback && !baseHasExplicitReleasePrefix(base) && defaultPrefix != "" {
 		for _, p := range pairs {
-			if p.rule == "" {
+			if p.rule.def == "" || p.rule.literalName {
 				continue
 			}
 			if _, forced := opts.ForceExtraDeploy[p.key]; forced {
@@ -195,6 +211,7 @@ func MapResources(resources []*unstructured.Unstructured, opts MapOptions) (*Map
 
 	overlay := map[string]any{}
 	mappedKeys := map[string]map[string]bool{}
+	mappedSubchartKeys := map[string]map[string]map[string]bool{}
 	decisions := make([]ResourceDecision, 0, len(pairs))
 
 	type fallbackItem struct {
@@ -217,7 +234,7 @@ func MapResources(resources []*unstructured.Unstructured, opts MapOptions) (*Map
 			continue
 		}
 
-		if p.rule == "" {
+		if p.rule.def == "" {
 			reason := fmt.Sprintf("unsupported resource kind %s %s", p.norm.GetAPIVersion(), p.norm.GetKind())
 			if opts.Strict {
 				return nil, fmt.Errorf("%s: %s", p.id, reason)
@@ -226,21 +243,53 @@ func MapResources(resources []*unstructured.Unstructured, opts MapOptions) (*Map
 			continue
 		}
 
-		sectionHint := sectionForRule(p.rule)
 		cueInputObj := p.norm.Object
 		var addState additiveMatchState
-		if add, hasAdd := opts.BaseAdditive[sectionHint]; hasAdd {
-			cleaned, st := subtractWorkloadAdditive(p.norm, add)
-			cueInputObj = cleaned.Object
-			addState = st
+		if p.rule.subchart == "" {
+			if add, hasAdd := opts.BaseAdditive[p.rule.section]; hasAdd {
+				cleaned, st := subtractWorkloadAdditive(p.norm, add)
+				cueInputObj = cleaned.Object
+				addState = st
+			}
 		}
 
-		section, entryKey, entry, mapErr := evaluateResourceRule(loaded.val, p.rule, ctxMap, cueInputObj, p.norm, effectivePrefix, opts.ReleaseName)
+		section, entryKey, entry, mapErr := evaluateResourceRule(loaded, p.rule, ctxMap, cueInputObj, p.norm, effectivePrefix, opts.ReleaseName)
 		if mapErr != nil {
 			if opts.Strict {
 				return nil, mapErr
 			}
 			fallbacks = append(fallbacks, fallbackItem{pair: p, reason: mapErr.Error()})
+			continue
+		}
+
+		if p.rule.subchart != "" {
+			subMap, ok := overlay[p.rule.subchart].(map[string]any)
+			if !ok {
+				subMap = map[string]any{}
+				overlay[p.rule.subchart] = subMap
+			}
+			subMap["enabled"] = true
+			secMap, ok := subMap[section].(map[string]any)
+			if !ok {
+				secMap = map[string]any{}
+				subMap[section] = secMap
+			}
+			secMap[entryKey] = entry
+
+			if mappedSubchartKeys[p.rule.subchart] == nil {
+				mappedSubchartKeys[p.rule.subchart] = map[string]map[string]bool{}
+			}
+			if mappedSubchartKeys[p.rule.subchart][section] == nil {
+				mappedSubchartKeys[p.rule.subchart][section] = map[string]bool{}
+			}
+			mappedSubchartKeys[p.rule.subchart][section][entryKey] = true
+
+			decisions = append(decisions, ResourceDecision{
+				Key:      p.key,
+				Identity: p.id,
+				Section:  p.rule.subchart + "." + section,
+				EntryKey: entryKey,
+			})
 			continue
 		}
 
@@ -326,7 +375,7 @@ func MapResources(resources []*unstructured.Unstructured, opts MapOptions) (*Map
 				Reason:     fb.reason,
 			})
 		}
-		extraMap, err := evaluateFormatExtraDeploy(loaded.val, extraEntries)
+		extraMap, err := evaluateFormatExtraDeploy(loaded.root, extraEntries)
 		if err != nil {
 			return nil, err
 		}
@@ -334,7 +383,7 @@ func MapResources(resources []*unstructured.Unstructured, opts MapOptions) (*Map
 	}
 
 	// Compute disablements for extraneous base resources via CUE #DisableBase.
-	disableMap, err := evaluateDisableBase(loaded.val, base, mappedKeys, opts.ActiveBaseExtraDeploy)
+	disableMap, err := evaluateDisableBase(loaded.root, base, mappedKeys, mappedSubchartKeys, opts.ActiveBaseExtraDeploy)
 	if err != nil {
 		return nil, err
 	}
@@ -346,88 +395,65 @@ func MapResources(resources []*unstructured.Unstructured, opts MapOptions) (*Map
 	}, nil
 }
 
-func ruleForResource(res *unstructured.Unstructured) string {
+type ruleSpec struct {
+	pkg           string
+	def           string
+	subchart      string
+	section       string
+	literalName   bool
+	escapeSpecTpl bool
+}
+
+func ruleForResource(res *unstructured.Unstructured) ruleSpec {
 	apiVersion := res.GetAPIVersion()
 	kind := res.GetKind()
 	switch {
 	case apiVersion == "apps/v1" && kind == "Deployment":
-		return "#MapDeployment"
+		return ruleSpec{def: "#MapDeployment", section: "deployments"}
 	case apiVersion == "apps/v1" && kind == "StatefulSet":
-		return "#MapStatefulSet"
+		return ruleSpec{def: "#MapStatefulSet", section: "statefulSets"}
 	case apiVersion == "apps/v1" && kind == "DaemonSet":
-		return "#MapDaemonSet"
+		return ruleSpec{def: "#MapDaemonSet", section: "daemonSets"}
 	case apiVersion == "v1" && kind == "Pod":
-		return "#MapPod"
+		return ruleSpec{def: "#MapPod", section: "pods"}
 	case apiVersion == "batch/v1" && kind == "Job":
 		if _, isHook := res.GetAnnotations()["helm.sh/hook"]; isHook {
-			return "#MapHook"
+			return ruleSpec{def: "#MapHook", section: "hooks"}
 		}
-		return "#MapJob"
+		return ruleSpec{def: "#MapJob", section: "jobs"}
 	case apiVersion == "batch/v1" && kind == "CronJob":
-		return "#MapCronJob"
+		return ruleSpec{def: "#MapCronJob", section: "cronJobs"}
 	case apiVersion == "v1" && kind == "Service":
-		return "#MapService"
+		return ruleSpec{def: "#MapService", section: "services"}
 	case apiVersion == "networking.k8s.io/v1" && kind == "Ingress":
-		return "#MapIngress"
+		return ruleSpec{def: "#MapIngress", section: "ingresses"}
 	case apiVersion == "networking.k8s.io/v1" && kind == "NetworkPolicy":
-		return "#MapNetworkPolicy"
+		return ruleSpec{def: "#MapNetworkPolicy", section: "networkPolicies"}
 	case apiVersion == "v1" && kind == "ConfigMap":
-		return "#MapConfigMap"
+		return ruleSpec{def: "#MapConfigMap", section: "configMaps"}
 	case apiVersion == "v1" && kind == "Secret":
-		return "#MapSecret"
+		return ruleSpec{def: "#MapSecret", section: "secrets"}
 	case (apiVersion == "autoscaling/v2" || apiVersion == "autoscaling/v2beta2") && kind == "HorizontalPodAutoscaler":
-		return "#MapHPA"
+		return ruleSpec{def: "#MapHPA", section: "hpas"}
 	case apiVersion == "policy/v1" && kind == "PodDisruptionBudget":
-		return "#MapPDB"
+		return ruleSpec{def: "#MapPDB", section: "pdbs"}
 	case apiVersion == "v1" && kind == "ServiceAccount":
-		return "#MapServiceAccount"
+		return ruleSpec{def: "#MapServiceAccount", section: "serviceAccount"}
 	case apiVersion == "v1" && kind == "PersistentVolumeClaim":
-		return "#MapPVC"
+		return ruleSpec{def: "#MapPVC", section: "pvcs"}
 	case apiVersion == "v1" && kind == "PersistentVolume":
-		return "#MapPV"
+		return ruleSpec{def: "#MapPV", section: "pvs"}
+	case (apiVersion == "gateway.networking.k8s.io/v1" || apiVersion == "gateway.networking.k8s.io/v1beta1") && kind == "HTTPRoute":
+		return ruleSpec{
+			pkg:           "subcharts/nuc_native_gateway",
+			def:           "#MapHTTPRoute",
+			subchart:      "nuc-native-gateway",
+			section:       "httpRoutes",
+			literalName:   true,
+			escapeSpecTpl: true,
+		}
 	default:
-		return ""
-	}
-}
-
-func sectionForRule(rule string) string {
-	switch rule {
-	case "#MapDeployment":
-		return "deployments"
-	case "#MapStatefulSet":
-		return "statefulSets"
-	case "#MapDaemonSet":
-		return "daemonSets"
-	case "#MapPod":
-		return "pods"
-	case "#MapJob":
-		return "jobs"
-	case "#MapHook":
-		return "hooks"
-	case "#MapCronJob":
-		return "cronJobs"
-	case "#MapService":
-		return "services"
-	case "#MapIngress":
-		return "ingresses"
-	case "#MapNetworkPolicy":
-		return "networkPolicies"
-	case "#MapConfigMap":
-		return "configMaps"
-	case "#MapSecret":
-		return "secrets"
-	case "#MapHPA":
-		return "hpas"
-	case "#MapPDB":
-		return "pdbs"
-	case "#MapServiceAccount":
-		return "serviceAccount"
-	case "#MapPVC":
-		return "pvcs"
-	case "#MapPV":
-		return "pvs"
-	default:
-		return ""
+		return ruleSpec{}
 	}
 }
 
@@ -441,23 +467,27 @@ func evaluatePrefix(root cue.Value, ctxMap map[string]any) (string, error) {
 }
 
 func evaluateResourceRule(
-	root cue.Value,
-	ruleName string,
+	loaded loadedProgram,
+	rule ruleSpec,
 	ctxMap map[string]any,
 	inputObj map[string]any,
 	res *unstructured.Unstructured,
 	effectivePrefix string,
 	releaseName string,
 ) (string, string, map[string]any, error) {
-	def := root.LookupPath(cue.ParsePath(ruleName))
+	pkgVal, ok := loaded.packages[rule.pkg]
+	if !ok {
+		return "", "", nil, fmt.Errorf("unknown CUE package %q for rule %s", rule.pkg, rule.def)
+	}
+	def := pkgVal.LookupPath(cue.ParsePath(rule.def))
 	if !def.Exists() {
-		return "", "", nil, fmt.Errorf("unknown CUE rule %s", ruleName)
+		return "", "", nil, fmt.Errorf("unknown CUE rule %s", rule.def)
 	}
 	inst := def.FillPath(cue.ParsePath("ctx"), ctxMap).FillPath(cue.ParsePath("in"), inputObj)
 
 	keyVal := inst.LookupPath(cue.ParsePath("key"))
 	if err := keyVal.Validate(cue.Concrete(true)); err != nil {
-		if effectivePrefix != "" && (!strings.HasPrefix(res.GetName(), effectivePrefix) || strings.TrimPrefix(res.GetName(), effectivePrefix) == "") {
+		if !rule.literalName && effectivePrefix != "" && (!strings.HasPrefix(res.GetName(), effectivePrefix) || strings.TrimPrefix(res.GetName(), effectivePrefix) == "") {
 			return "", "", nil, fmt.Errorf("%s metadata.name %q does not match effective NXS naming prefix %q for release %q (set releasePrefix in --base-values or rename the %s): %w",
 				res.GetKind(), res.GetName(), effectivePrefix, releaseName, res.GetKind(), err)
 		}
@@ -483,6 +513,11 @@ func evaluateResourceRule(
 	if err := entryVal.Decode(&entry); err != nil {
 		return "", "", nil, fmt.Errorf("decode entry for %s/%s: %w", res.GetKind(), res.GetName(), err)
 	}
+	if rule.escapeSpecTpl {
+		if spec, exists := entry["spec"]; exists && spec != nil {
+			entry["spec"] = escapeHelmTemplates(spec)
+		}
+	}
 	return section, entryKey, entry, nil
 }
 
@@ -499,15 +534,25 @@ func evaluateFormatExtraDeploy(root cue.Value, entries map[string]any) (map[stri
 	return out, nil
 }
 
-func evaluateDisableBase(root cue.Value, base map[string]any, mappedKeys map[string]map[string]bool, activeExtraDeploy map[string]bool) (map[string]any, error) {
+func evaluateDisableBase(
+	root cue.Value,
+	base map[string]any,
+	mappedKeys map[string]map[string]bool,
+	mappedSubchartKeys map[string]map[string]map[string]bool,
+	activeExtraDeploy map[string]bool,
+) (map[string]any, error) {
 	filterExtra := activeExtraDeploy != nil
 	activeMap := activeExtraDeploy
 	if activeMap == nil {
 		activeMap = map[string]bool{}
 	}
+	if mappedSubchartKeys == nil {
+		mappedSubchartKeys = map[string]map[string]map[string]bool{}
+	}
 	inst := root.LookupPath(cue.ParsePath("#DisableBase")).
 		FillPath(cue.ParsePath("base"), base).
 		FillPath(cue.ParsePath("mappedKeys"), mappedKeys).
+		FillPath(cue.ParsePath("mappedSubchartKeys"), mappedSubchartKeys).
 		FillPath(cue.ParsePath("filterExtraDeploy"), filterExtra).
 		FillPath(cue.ParsePath("activeExtraDeploy"), activeMap)
 
@@ -527,7 +572,7 @@ type resourcePair struct {
 	norm *unstructured.Unstructured
 	key  manifest.ResourceKey
 	id   string
-	rule string
+	rule ruleSpec
 }
 
 func resolveSelectorMode(pairs []resourcePair, forced map[manifest.ResourceKey]string, base map[string]any) (useDefault bool, emitFalse bool) {
@@ -539,7 +584,7 @@ func resolveSelectorMode(pairs []resourcePair, forced map[manifest.ResourceKey]s
 		}
 	}
 	for _, p := range pairs {
-		if p.rule == "" {
+		if p.rule.def == "" {
 			continue
 		}
 		if _, isForced := forced[p.key]; isForced {
@@ -622,11 +667,11 @@ func mergeOverlay(dst, src map[string]any) {
 	for k, v := range src {
 		if srcMap, ok := v.(map[string]any); ok {
 			if dstMap, ok := dst[k].(map[string]any); ok {
-				maps.Copy(dstMap, srcMap)
+				mergeOverlay(dstMap, srcMap)
 				continue
 			}
 			copied := make(map[string]any, len(srcMap))
-			maps.Copy(copied, srcMap)
+			mergeOverlay(copied, srcMap)
 			dst[k] = copied
 			continue
 		}

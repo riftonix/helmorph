@@ -126,6 +126,17 @@ metadata:
 spec:
   hostnames:
     - prototype.example.com
+---
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMServiceScrape
+metadata:
+  name: prototype-metrics
+  namespace: prod
+  annotations:
+    expr: "{{ $labels.app }}"
+spec:
+  endpoints:
+    - port: metrics
 NOTES:
 Installed!
 `

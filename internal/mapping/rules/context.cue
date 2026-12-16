@@ -13,6 +13,14 @@ import (
 	useDefaultSelectorLabels: bool | *true
 }
 
+// #CommonMetadata accepts cleaned Kubernetes ObjectMeta fields.
+#CommonMetadata: {
+	name:         string & !=""
+	namespace?:   string | null
+	labels?:      {[string]: string} | null
+	annotations?: {[string]: string} | null
+}
+
 // #NXSManagedLabels are unconditionally rendered by nxs-universal-chart 3.2.5
 // helpers.app.labels and helpers.app.podSelectorLabels.
 #NXSManagedLabels: [
