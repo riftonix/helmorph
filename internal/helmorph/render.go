@@ -10,6 +10,7 @@ import (
 	"helm.sh/helm/v4/pkg/chart/common"
 	"helm.sh/helm/v4/pkg/chart/common/util"
 	chart "helm.sh/helm/v4/pkg/chart/v2"
+	chartutil "helm.sh/helm/v4/pkg/chart/v2/util"
 	"helm.sh/helm/v4/pkg/engine"
 	"sigs.k8s.io/yaml"
 )
@@ -26,16 +27,25 @@ func Render(loaded *chart.Chart, valuesYAML []byte, releaseName, namespace strin
 }
 
 func renderMap(loaded *chart.Chart, values map[string]any, releaseName, namespace string) ([]byte, error) {
+	cloned := cloneChart(loaded)
+	depValues := deepCopyMap(values)
+	if depValues == nil {
+		depValues = map[string]any{}
+	}
+	if err := chartutil.ProcessDependencies(cloned, common.Values(depValues)); err != nil {
+		return nil, fmt.Errorf("process chart dependencies: %w", err)
+	}
+
 	options := common.ReleaseOptions{
 		Name:      releaseName,
 		Namespace: namespace,
 		IsInstall: true,
 	}
-	renderValues, err := util.ToRenderValues(loaded, values, options, fixedCapabilities())
+	renderValues, err := util.ToRenderValues(cloned, values, options, fixedCapabilities())
 	if err != nil {
 		return nil, fmt.Errorf("validate values and prepare render: %w", err)
 	}
-	rendered, err := engine.Render(loaded, renderValues)
+	rendered, err := engine.Render(cloned, renderValues)
 	if err != nil {
 		return nil, fmt.Errorf("render chart: %w", err)
 	}
@@ -52,6 +62,35 @@ func renderMap(loaded *chart.Chart, values map[string]any, releaseName, namespac
 		}
 	}
 	return output.Bytes(), nil
+}
+
+func cloneChart(src *chart.Chart) *chart.Chart {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if src.Metadata != nil {
+		md := *src.Metadata
+		if src.Metadata.Dependencies != nil {
+			md.Dependencies = make([]*chart.Dependency, len(src.Metadata.Dependencies))
+			for i, dep := range src.Metadata.Dependencies {
+				if dep != nil {
+					depCopy := *dep
+					md.Dependencies[i] = &depCopy
+				}
+			}
+		}
+		cp.Metadata = &md
+	}
+	cp.Values = deepCopyMap(src.Values)
+
+	deps := src.Dependencies()
+	clonedDeps := make([]*chart.Chart, len(deps))
+	for i, dep := range deps {
+		clonedDeps[i] = cloneChart(dep)
+	}
+	cp.SetDependencies(clonedDeps...)
+	return &cp
 }
 
 func fixedCapabilities() *common.Capabilities {
