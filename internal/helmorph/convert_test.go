@@ -1326,6 +1326,100 @@ spec:
 	}
 }
 
+func TestConvertPreservesNestedNull(t *testing.T) {
+	t.Parallel()
+
+	const deployment = `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prototype-web
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: web
+          image: nginx:1.27.5
+          env:
+            - name: NULL_VALUE
+              value: null
+            - name: EMPTY_VALUE
+              value: ""
+            - name: OMITTED_VALUE
+`
+	const customResource = `---
+apiVersion: example.org/v1
+kind: Widget
+metadata:
+  name: sample
+spec:
+  options:
+    enabled: null
+    items: [first, null, last]
+`
+	ctx := context.Background()
+	loader := ocichart.DefaultLoader()
+	for _, tc := range []struct {
+		name     string
+		manifest string
+		strict   bool
+		paths    [][]string
+	}{
+		{
+			name:     "native Deployment in strict mode",
+			manifest: deployment,
+			strict:   true,
+			paths:    [][]string{{"deployments", "web"}},
+		},
+		{
+			name:     "unsupported container field forces fallback",
+			manifest: deployment + "          terminationMessagePolicy: FallbackToLogsOnError\n",
+			paths:    [][]string{{"extraDeploy", "deployment-prototype-web"}},
+		},
+		{
+			name:     "null in an integer field requires fallback",
+			manifest: strings.Replace(deployment, "replicas: 2", "replicas: null", 1),
+			paths:    [][]string{{"extraDeploy", "deployment-prototype-web"}},
+		},
+		{
+			name:     "only the custom resource falls back",
+			manifest: deployment + customResource,
+			paths:    [][]string{{"deployments", "web"}, {"extraDeploy", "widget-sample"}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := []byte(tc.manifest)
+			values, err := Convert(ctx, loader, ConvertOptions{
+				Manifest:    input,
+				ReleaseName: testReleaseName,
+				Strict:      tc.strict,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			obj := decodeValues(t, values).Object
+			for _, path := range tc.paths {
+				if _, found, err := unstructured.NestedMap(obj, path...); err != nil || !found {
+					t.Fatalf("expected %s in values, got %s (err: %v)", strings.Join(path, "."), values, err)
+				}
+			}
+			if err := VerifyValues(ctx, loader, VerifyOptions{
+				Values:      values,
+				Reference:   input,
+				ReleaseName: testReleaseName,
+			}); err != nil {
+				t.Fatalf("verify against original manifest failed: %v", err)
+			}
+		})
+	}
+}
+
 func TestConvertHTTPRouteNative(t *testing.T) {
 	t.Parallel()
 
@@ -1419,6 +1513,9 @@ metadata:
   name: legacy-route
   namespace: edge-gateway
 spec:
+  parentRefs:
+    - name: gateway
+      sectionName: null
   hostnames:
     - legacy.example.com
 ---
