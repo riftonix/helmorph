@@ -267,6 +267,110 @@ func TestConvertIgnoresKeyOrderAndTopLevelStatus(t *testing.T) {
 	}
 }
 
+func TestConvertSelectorNameOverride(t *testing.T) {
+	t.Parallel()
+
+	loaded := loadTestChart(t)
+	loader := ocichart.DefaultLoader()
+	const values = `nameOverride: payments
+deployments:
+  web:
+    containers:
+      app:
+        image: nginx
+        imageTag: "1.27.5"
+services:
+  web:
+    ports:
+      - port: 80
+        targetPort: 8080
+`
+	const common = "releasePrefix: \"-\"\n"
+	render := func(base string) []byte {
+		t.Helper()
+		data, err := Render(loaded, []byte(base+values), testReleaseName, testNamespace)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	plain := render(common)
+	const withSuffix = common + "generic:\n  nameSuffix: prod\n"
+	const customSelectors = common + "generic:\n  useDefaultSelectorLabels: false\n"
+	dump := append([]byte(`NAME: prototype
+USER-SUPPLIED VALUES:
+nameOverride: ignored
+COMPUTED VALUES:
+generic:
+  fullnameOverride: ignored
+MANIFEST:
+`), plain...)
+
+	for _, tc := range []struct {
+		name     string
+		input    []byte
+		base     string
+		strict   bool
+		wantName string
+		wantErr  bool
+	}{
+		{name: "strict with common base", input: dump, base: common, strict: true, wantName: "payments"},
+		{name: "before fallback", input: plain, base: common, wantName: "payments"},
+		{name: "remap prefixed names", input: render(""), strict: true, wantName: "payments"},
+		{name: "already reproducible", input: plain, base: customSelectors, strict: true},
+		{name: "matching base", input: plain, base: common + "nameOverride: payments\n", strict: true},
+		{name: "explicit name", input: plain, base: common + "nameOverride: other\n", strict: true, wantErr: true},
+		{name: "explicit fullname", input: plain, base: common + "generic:\n  fullnameOverride: other\n", strict: true, wantErr: true},
+		{name: "reject mismatched render", input: plain, base: withSuffix, strict: true, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := ConvertOptions{Manifest: tc.input, ReleaseName: testReleaseName, Strict: tc.strict}
+			if tc.base != "" {
+				opts.BaseValues = [][]byte{[]byte(tc.base)}
+			}
+			out, err := Convert(t.Context(), loader, opts)
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "spec.selector") {
+					t.Fatalf("expected selector mismatch, got %v", err)
+				}
+				if tc.base == withSuffix && !strings.Contains(err.Error(), "prototype-prod") {
+					t.Fatalf("expected the original render error, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			overlay := decodeValues(t, out).Object
+			name, _ := overlay["nameOverride"].(string)
+			if name != tc.wantName || nestedKeyExists(overlay, []string{"generic", "fullnameOverride"}) || overlay["extraDeploy"] != nil {
+				t.Fatalf("unexpected naming or fallback in overlay:\n%s", out)
+			}
+			if tc.base == "" && (overlay["releasePrefix"] != nil || !nestedKeyExists(overlay, []string{"deployments", "web"})) {
+				t.Fatalf("expected native key web under the inferred prefix:\n%s", out)
+			}
+			if err := VerifyValues(t.Context(), loader, VerifyOptions{
+				Reference: tc.input, ReleaseName: testReleaseName, BaseValues: opts.BaseValues, Values: out,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+
+	t.Run("failed guess keeps fallback", func(t *testing.T) {
+		out, err := Convert(t.Context(), loader, ConvertOptions{
+			Manifest: plain, ReleaseName: testReleaseName, BaseValues: [][]byte{[]byte(withSuffix)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		overlay := decodeValues(t, out).Object
+		if overlay["nameOverride"] != nil || overlay["extraDeploy"] == nil {
+			t.Fatalf("expected fallback without the rejected override:\n%s", out)
+		}
+	})
+}
+
 func TestConvertRejectsChangedSelector(t *testing.T) {
 	t.Parallel()
 

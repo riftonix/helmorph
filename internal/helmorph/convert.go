@@ -55,34 +55,40 @@ func Convert(ctx context.Context, loader *ocichart.Loader, opts ConvertOptions) 
 	}
 	mergedBase := mergeValueMaps(baseLayers...)
 
-	var (
-		baseAdditive          map[string]mapping.WorkloadAdditive
-		activeBaseExtraDeploy map[string]bool
-	)
-	if len(opts.BaseValues) > 0 {
-		baseAdditive = probeBaseAdditive(loaded, mergedBase, parsed.Resources, releaseName, renderNamespace)
-		activeBaseExtraDeploy = probeActiveBaseExtraDeploy(loaded, mergedBase, releaseName, renderNamespace)
-	}
-
 	forceExtraDeploy := map[manifest.ResourceKey]string{}
+	mapOpts := mapping.MapOptions{
+		ReleaseName:      releaseName,
+		RenderNamespace:  renderNamespace,
+		Base:             mergedBase,
+		ForceExtraDeploy: forceExtraDeploy,
+		Strict:           opts.Strict,
+	}
+	if len(opts.BaseValues) > 0 {
+		probeBase(loaded, parsed.Resources, &mapOpts)
+	}
 	maxIterations := len(parsed.Resources) + 2
 
 	var result *mapping.MapResult
 	for iter := 0; iter < maxIterations; iter++ {
-		result, err = mapping.MapResources(parsed.Resources, mapping.MapOptions{
-			ReleaseName:           releaseName,
-			RenderNamespace:       renderNamespace,
-			Base:                  mergedBase,
-			BaseAdditive:          baseAdditive,
-			ActiveBaseExtraDeploy: activeBaseExtraDeploy,
-			ForceExtraDeploy:      forceExtraDeploy,
-			Strict:                opts.Strict,
-		})
+		var report *manifest.VerifyReport
+		var renderErr error
+		result, err = mapping.MapResources(parsed.Resources, mapOpts)
+		if err == nil {
+			report, renderErr = renderAndVerifySet(loaded, mergeValueMaps(mergedBase, result.Overlay), parsed.Resources, releaseName, renderNamespace)
+			if renderErr == nil && report.OK() {
+				break
+			}
+		}
+
+		if iter == 0 {
+			if candidate := trySelectorNameOverride(loaded, parsed.Resources, mapOpts); candidate != nil {
+				result = candidate
+				break
+			}
+		}
 		if err != nil {
 			return nil, fmt.Errorf("convert: %w", err)
 		}
-
-		report, renderErr := renderAndVerifySet(loaded, mergeValueMaps(mergedBase, result.Overlay), parsed.Resources, releaseName, renderNamespace)
 		if renderErr != nil {
 			if opts.Strict {
 				return nil, renderErr
@@ -94,9 +100,6 @@ func Convert(ctx context.Context, loader *ocichart.Loader, opts ConvertOptions) 
 			continue
 		}
 
-		if report.OK() {
-			break
-		}
 		if opts.Strict {
 			return nil, report.Err()
 		}
@@ -140,6 +143,34 @@ func Convert(ctx context.Context, loader *ocichart.Loader, opts ConvertOptions) 
 		return nil, fmt.Errorf("serialize values: %w", err)
 	}
 	return output, nil
+}
+
+// Try once before fallback. A failed guess must leave the original diagnostics
+// and the user-supplied base used for pruning unchanged.
+func trySelectorNameOverride(loaded *chart.Chart, resources []*unstructured.Unstructured, opts mapping.MapOptions) *mapping.MapResult {
+	name := mapping.SelectorNameOverride(resources, opts)
+	if name == "" {
+		return nil
+	}
+	base := opts.Base
+	opts.Base = mergeValueMaps(base, map[string]any{"nameOverride": name})
+	// Base templates may depend on the new name, as may native resource keys.
+	probeBase(loaded, resources, &opts)
+	candidate, err := mapping.MapResources(resources, opts)
+	if err != nil {
+		return nil
+	}
+	candidate.Overlay["nameOverride"] = name
+	report, err := renderAndVerifySet(loaded, mergeValueMaps(base, candidate.Overlay), resources, opts.ReleaseName, opts.RenderNamespace)
+	if err != nil || !report.OK() {
+		return nil
+	}
+	return candidate
+}
+
+func probeBase(loaded *chart.Chart, resources []*unstructured.Unstructured, opts *mapping.MapOptions) {
+	opts.BaseAdditive = probeBaseAdditive(loaded, opts.Base, resources, opts.ReleaseName, opts.RenderNamespace)
+	opts.ActiveBaseExtraDeploy = probeActiveBaseExtraDeploy(loaded, opts.Base, opts.ReleaseName, opts.RenderNamespace)
 }
 
 func probeBaseAdditive(loaded *chart.Chart, mergedBase map[string]any, resources []*unstructured.Unstructured, releaseName, renderNamespace string) map[string]mapping.WorkloadAdditive {
