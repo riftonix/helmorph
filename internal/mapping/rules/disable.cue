@@ -74,7 +74,8 @@ import "list"
 		for section, entries in base if list.Contains(#disableableSections, section) && entries != null {
 			let _mappedSection = [for mk, mv in mappedKeys if mk == section {mv}, {}][0]
 			if (entries & {...}) != _|_ {
-				for k, v in entries if v != null && !(#isDisabled & {#entry: v}).result {
+				// Filter deleted entries before applying the struct-only check.
+				for k, v in entries if v != null if !(#isDisabled & {#entry: v}).result {
 					let _isMapped = [for mk, mv in _mappedSection if mk == k && mv == true {true}, false][0]
 					if !_isMapped {
 						"\(section)": "\(k)": disabled: true

@@ -350,7 +350,7 @@ func MapResources(resources []*unstructured.Unstructured, opts MapOptions) (*Map
 		}
 	}
 
-	// Prepare and format extraDeploy fallback entries via CUE #FormatExtraDeploy.
+	// Keep arbitrary fallback manifests out of the native CUE rules.
 	if len(fallbacks) > 0 {
 		usedExtraKeys := map[string]bool{}
 		if baseExtra, ok := base["extraDeploy"].(map[string]any); ok {
@@ -375,11 +375,7 @@ func MapResources(resources []*unstructured.Unstructured, opts MapOptions) (*Map
 				Reason:     fb.reason,
 			})
 		}
-		extraMap, err := evaluateFormatExtraDeploy(loaded.root, extraEntries)
-		if err != nil {
-			return nil, err
-		}
-		mergeOverlay(overlay, extraMap)
+		overlay["extraDeploy"] = extraEntries
 	}
 
 	// Compute disablements for extraneous base resources via CUE #DisableBase.
@@ -457,8 +453,15 @@ func ruleForResource(res *unstructured.Unstructured) ruleSpec {
 	}
 }
 
+// fillData preserves explicit nulls in manifests and base values. Passing Go
+// data directly to FillPath would turn nil into the incomplete CUE value _.
+func fillData(v cue.Value, field string, data any) cue.Value {
+	encoded := v.Context().Encode(data, cue.NilIsAny(false))
+	return v.FillPath(cue.MakePath(cue.Str(field)), encoded)
+}
+
 func evaluatePrefix(root cue.Value, ctxMap map[string]any) (string, error) {
-	def := root.LookupPath(cue.ParsePath("#EffectivePrefix")).FillPath(cue.ParsePath("ctx"), ctxMap)
+	def := fillData(root.LookupPath(cue.ParsePath("#EffectivePrefix")), "ctx", ctxMap)
 	prefix, err := def.LookupPath(cue.ParsePath("prefix")).String()
 	if err != nil {
 		return "", fmt.Errorf("evaluate NXS effective prefix: %w", err)
@@ -483,7 +486,8 @@ func evaluateResourceRule(
 	if !def.Exists() {
 		return "", "", nil, fmt.Errorf("unknown CUE rule %s", rule.def)
 	}
-	inst := def.FillPath(cue.ParsePath("ctx"), ctxMap).FillPath(cue.ParsePath("in"), inputObj)
+	inst := fillData(def, "ctx", ctxMap)
+	inst = fillData(inst, "in", inputObj)
 
 	keyVal := inst.LookupPath(cue.ParsePath("key"))
 	if err := keyVal.Validate(cue.Concrete(true)); err != nil {
@@ -521,19 +525,6 @@ func evaluateResourceRule(
 	return section, entryKey, entry, nil
 }
 
-func evaluateFormatExtraDeploy(root cue.Value, entries map[string]any) (map[string]any, error) {
-	inst := root.LookupPath(cue.ParsePath("#FormatExtraDeploy")).FillPath(cue.ParsePath("entries"), entries)
-	outVal := inst.LookupPath(cue.ParsePath("output"))
-	if err := outVal.Validate(cue.Concrete(true)); err != nil {
-		return nil, fmt.Errorf("evaluate extraDeploy CUE output: %w", err)
-	}
-	var out map[string]any
-	if err := outVal.Decode(&out); err != nil {
-		return nil, fmt.Errorf("decode extraDeploy CUE output: %w", err)
-	}
-	return out, nil
-}
-
 func evaluateDisableBase(
 	root cue.Value,
 	base map[string]any,
@@ -549,12 +540,12 @@ func evaluateDisableBase(
 	if mappedSubchartKeys == nil {
 		mappedSubchartKeys = map[string]map[string]map[string]bool{}
 	}
-	inst := root.LookupPath(cue.ParsePath("#DisableBase")).
-		FillPath(cue.ParsePath("base"), base).
-		FillPath(cue.ParsePath("mappedKeys"), mappedKeys).
-		FillPath(cue.ParsePath("mappedSubchartKeys"), mappedSubchartKeys).
-		FillPath(cue.ParsePath("filterExtraDeploy"), filterExtra).
-		FillPath(cue.ParsePath("activeExtraDeploy"), activeMap)
+	inst := root.LookupPath(cue.ParsePath("#DisableBase"))
+	inst = fillData(inst, "base", base)
+	inst = fillData(inst, "mappedKeys", mappedKeys)
+	inst = fillData(inst, "mappedSubchartKeys", mappedSubchartKeys)
+	inst = fillData(inst, "filterExtraDeploy", filterExtra)
+	inst = fillData(inst, "activeExtraDeploy", activeMap)
 
 	outVal := inst.LookupPath(cue.ParsePath("output"))
 	if err := outVal.Validate(cue.Concrete(true)); err != nil {
