@@ -52,6 +52,16 @@ func TestMapDeploymentNaming(t *testing.T) {
 			wantKey:     "web",
 		},
 		{
+			name:        "null prefix and suffix in base use defaults",
+			deployName:  "prototype-web",
+			releaseName: "prototype",
+			base: map[string]any{
+				"releasePrefix": nil,
+				"generic":       map[string]any{"nameSuffix": nil},
+			},
+			wantKey: "web",
+		},
+		{
 			name:        "unprefixed with releasePrefix dash in base",
 			deployName:  "web",
 			releaseName: "prototype",
@@ -164,6 +174,7 @@ func TestMapDeploymentDisablementsAndReenable(t *testing.T) {
 			"alreadyOff": map[string]any{
 				"disabled": true,
 			},
+			"removed": nil,
 		},
 		"services": map[string]any{
 			"api": map[string]any{
@@ -175,7 +186,8 @@ func TestMapDeploymentDisablementsAndReenable(t *testing.T) {
 		},
 		"jobs": "migrate:\n  containers: []\n",
 		"extraDeploy": map[string]any{
-			"raw": "apiVersion: v1\nkind: ConfigMap\n",
+			"raw":     "apiVersion: v1\nkind: ConfigMap\n",
+			"removed": nil,
 		},
 		"imagePullSecrets": map[string]any{
 			"regcred": "e30=",
@@ -814,7 +826,10 @@ func TestMapResourcesHTTPRouteNativeAndBaseDisablement(t *testing.T) {
 				"name":      "legacy-route",
 				"namespace": "edge-gateway",
 			},
-			"spec": map[string]any{"hostnames": []any{"legacy.example.com"}},
+			"spec": map[string]any{
+				"hostnames":  []any{"legacy.example.com"},
+				"parentRefs": []any{map[string]any{"name": "gateway", "sectionName": nil}},
+			},
 		}}
 		bare := &unstructured.Unstructured{Object: map[string]any{
 			"apiVersion": "gateway.networking.k8s.io/v1",
@@ -867,6 +882,9 @@ func TestMapResourcesHTTPRouteNativeAndBaseDisablement(t *testing.T) {
 		legacy := routes["legacy-route"].(map[string]any)
 		if legacy["apiVersion"] != "gateway.networking.k8s.io/v1beta1" || legacy["namespace"] != "edge-gateway" {
 			t.Fatalf("expected v1beta1 and cross-namespace preserved, got %#v", legacy)
+		}
+		if !reflect.DeepEqual(legacy["spec"], crossNSBeta.Object["spec"]) {
+			t.Fatalf("expected HTTPRoute spec including explicit null, got %#v", legacy["spec"])
 		}
 
 		bareEntry := routes["bare-route"].(map[string]any)
