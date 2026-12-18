@@ -594,6 +594,35 @@ func resolveSelectorMode(pairs []resourcePair, forced map[manifest.ResourceKey]s
 	return true, false
 }
 
+// SelectorNameOverride suggests a name only when at least two selectors agree.
+// The caller must verify the full render before accepting the suggestion.
+func SelectorNameOverride(resources []*unstructured.Unstructured, opts MapOptions) string {
+	if _, explicit := opts.Base["nameOverride"]; explicit || baseHasGenericKey(opts.Base, "fullnameOverride") {
+		return ""
+	}
+	var candidate string
+	count := 0
+	for _, res := range resources {
+		if res == nil || ruleForResource(res).def == "" {
+			continue
+		}
+		selector := extractSelectorMap(res)
+		if len(selector) == 0 {
+			continue
+		}
+		name, _ := selector["app.kubernetes.io/name"].(string)
+		if name == "" || name == opts.ReleaseName || (candidate != "" && name != candidate) {
+			return ""
+		}
+		candidate = name
+		count++
+	}
+	if count < 2 {
+		return ""
+	}
+	return candidate
+}
+
 func extractSelectorMap(res *unstructured.Unstructured) map[string]any {
 	switch res.GetKind() {
 	case "Deployment", "StatefulSet", "DaemonSet", "PodDisruptionBudget":

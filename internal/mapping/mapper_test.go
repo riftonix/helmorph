@@ -34,6 +34,39 @@ func makeDeployment(name string, replicas int64, containerName, image string) *u
 	}
 }
 
+func TestSelectorNameOverride(t *testing.T) {
+	t.Parallel()
+
+	service := func(key, name string) *unstructured.Unstructured {
+		return &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "v1", "kind": "Service",
+			"metadata": map[string]any{"name": key},
+			"spec":     map[string]any{"selector": map[string]any{"app.kubernetes.io/name": name}},
+		}}
+	}
+	web := service("web", "payments")
+	api := service("api", "payments")
+	for _, tc := range []struct {
+		name      string
+		resources []*unstructured.Unstructured
+		base      map[string]any
+		want      string
+	}{
+		{name: "agreement", resources: []*unstructured.Unstructured{web, api}, want: "payments"},
+		{name: "single selector", resources: []*unstructured.Unstructured{web}},
+		{name: "late conflict", resources: []*unstructured.Unstructured{web, api, service("other", "orders")}},
+		{name: "empty name", resources: []*unstructured.Unstructured{web, api, service("empty", "")}},
+		{name: "explicit empty name", resources: []*unstructured.Unstructured{web, api}, base: map[string]any{"nameOverride": ""}},
+		{name: "explicit fullname", resources: []*unstructured.Unstructured{web, api}, base: map[string]any{"generic": map[string]any{"fullnameOverride": "other"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := SelectorNameOverride(tc.resources, MapOptions{ReleaseName: "prototype", Base: tc.base}); got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestMapDeploymentNaming(t *testing.T) {
 	t.Parallel()
 
