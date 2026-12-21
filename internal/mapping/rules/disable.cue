@@ -49,6 +49,16 @@ import "list"
 	"tlsRoutes",
 ]
 
+// Resource collections inside the nuc-victoria-metrics subchart (suppressed via null).
+#nucVictoriaMetricsCollections: [
+	"vmAlerts",
+	"vmProbes",
+	"vmRules",
+	"vmScrapeConfigs",
+	"vmServiceScrapes",
+	"vmStaticScrapes",
+]
+
 #isDisabled: {
 	#entry: {...}
 	result: [
@@ -131,6 +141,29 @@ import "list"
 				for col, entries in cfg if list.Contains(#nucNativeGatewayCollections, col) && entries != null && (entries & {...}) != _|_ {
 					let _mappedCol = [for mk, mv in _mappedSub if mk == col {mv}, {}][0]
 					for k, v in entries if v != null && k != "__helm_docs_example__" {
+						let _isMapped = [for mk, mv in _mappedCol if mk == k && mv == true {true}, false][0]
+						if !_isMapped {
+							"\(subchart)": "\(col)": "\(k)": null
+						}
+					}
+				}
+			}
+		}
+
+		for subchart, cfg in base if subchart == "nuc-victoria-metrics" && cfg != null && (cfg & {...}) != _|_ {
+			let _enabled = [for k, v in cfg if k == "enabled" && v == true {true}, false][0]
+			let _mappedSub = [for mk, mv in mappedSubchartKeys if mk == subchart {mv}, {}][0]
+			let _hasMapped = [
+				for _, secMap in _mappedSub for _, isMapped in secMap if isMapped == true {true},
+				false,
+			][0]
+			if _enabled && !_hasMapped {
+				"\(subchart)": enabled: false
+			}
+			if _hasMapped {
+				for col, entries in cfg if list.Contains(#nucVictoriaMetricsCollections, col) && entries != null && (entries & {...}) != _|_ {
+					let _mappedCol = [for mk, mv in _mappedSub if mk == col {mv}, {}][0]
+					for k, v in entries if v != null {
 						let _isMapped = [for mk, mv in _mappedCol if mk == k && mv == true {true}, false][0]
 						if !_isMapped {
 							"\(subchart)": "\(col)": "\(k)": null

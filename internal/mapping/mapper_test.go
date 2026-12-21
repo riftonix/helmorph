@@ -429,16 +429,16 @@ func TestMapResourcesUnprefixedFallbackAndExtraDeploy(t *testing.T) {
 	t.Parallel()
 
 	dep := makeDeployment("web", 2, "app", "nginx:1.27.5")
-	vmScrape := &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "operator.victoriametrics.com/v1beta1",
-		"kind":       "VMServiceScrape",
+	podMonitor := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "monitoring.coreos.com/v1",
+		"kind":       "PodMonitor",
 		"metadata": map[string]any{
 			"name":        "web",
 			"namespace":   "prod",
 			"uid":         "strip-me",
 			"annotations": map[string]any{"expr": "{{ $labels.app }}"},
 		},
-		"spec": map[string]any{"endpoints": []any{map[string]any{"port": "metrics"}}},
+		"spec": map[string]any{"podMetricsEndpoints": []any{map[string]any{"port": "metrics"}}},
 	}}
 	crossNS := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "monitoring.coreos.com/v1",
@@ -453,7 +453,7 @@ func TestMapResourcesUnprefixedFallbackAndExtraDeploy(t *testing.T) {
 	hostNetDep.SetNamespace("prod")
 	_ = unstructured.SetNestedField(hostNetDep.Object, true, "spec", "template", "spec", "hostNetwork")
 
-	res, err := MapResources([]*unstructured.Unstructured{dep, vmScrape, crossNS, hostNetDep}, MapOptions{
+	res, err := MapResources([]*unstructured.Unstructured{dep, podMonitor, crossNS, hostNetDep}, MapOptions{
 		ReleaseName:     "prototype",
 		RenderNamespace: "prod",
 		Base: map[string]any{
@@ -478,15 +478,15 @@ func TestMapResourcesUnprefixedFallbackAndExtraDeploy(t *testing.T) {
 	if _, exists := extra["inactive-cond"]; exists {
 		t.Fatalf("inactive conditional base extraDeploy must not be nullified: %#v", extra)
 	}
-	scrapeObj := extra["vmservicescrape-web"].(map[string]any)
-	scrapeMeta := scrapeObj["metadata"].(map[string]any)
-	if _, hasNS := scrapeMeta["namespace"]; hasNS {
-		t.Fatalf("release-scoped extraDeploy namespace should be stripped: %#v", scrapeMeta)
+	pmObj := extra["podmonitor-web"].(map[string]any)
+	pmMeta := pmObj["metadata"].(map[string]any)
+	if _, hasNS := pmMeta["namespace"]; hasNS {
+		t.Fatalf("release-scoped extraDeploy namespace should be stripped: %#v", pmMeta)
 	}
-	if _, hasUID := scrapeMeta["uid"]; hasUID {
-		t.Fatalf("runtime uid should be stripped from extraDeploy: %#v", scrapeMeta)
+	if _, hasUID := pmMeta["uid"]; hasUID {
+		t.Fatalf("runtime uid should be stripped from extraDeploy: %#v", pmMeta)
 	}
-	gotExpr := scrapeMeta["annotations"].(map[string]any)["expr"].(string)
+	gotExpr := pmMeta["annotations"].(map[string]any)["expr"].(string)
 	if gotExpr != `{{ "{{" }} $labels.app {{ "}}" }}` {
 		t.Fatalf("expected escaped template expression, got %q", gotExpr)
 	}
@@ -1015,6 +1015,114 @@ func TestMapResourcesHTTPRouteNativeAndBaseDisablement(t *testing.T) {
 			gws := gw["gateways"].(map[string]any)
 			if val, exists := gws["extra-gw"]; !exists || val != nil {
 				t.Fatalf("expected extraneous gateways.extra-gw: null, got %#v", gws)
+			}
+		}
+	})
+}
+
+func TestMapResourcesVMServiceScrapeAndOutOfScopeFields(t *testing.T) {
+	t.Parallel()
+
+	t.Run("maps VMServiceScrape with common metadata subtraction, apiVersion override, and key disambiguation", func(t *testing.T) {
+		t.Parallel()
+
+		cross := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "operator.victoriametrics.com/v1beta1",
+			"kind":       "VMServiceScrape",
+			"metadata":   map[string]any{"name": "metrics", "namespace": "monitoring"},
+			"spec":       map[string]any{"endpoints": []any{map[string]any{"port": "metrics"}}},
+		}}
+		rel := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "operator.victoriametrics.com/v1beta1",
+			"kind":       "VMServiceScrape",
+			"metadata": map[string]any{
+				"name":        "metrics",
+				"namespace":   "prod",
+				"labels":      map[string]any{"shared": "base", "team": "pay"},
+				"annotations": map[string]any{"shared-ann": "base", "expr": "{{ $labels.app }}"},
+			},
+			"spec": map[string]any{
+				"endpoints": []any{map[string]any{"port": "metrics", "path": "{{ $labels.app }}"}},
+			},
+		}}
+
+		res, err := MapResources([]*unstructured.Unstructured{cross, rel}, MapOptions{
+			ReleaseName:     "prototype",
+			RenderNamespace: "prod",
+			Strict:          true,
+			Base: map[string]any{
+				"nuc-victoria-metrics": map[string]any{
+					"enabled":           true,
+					"apiVersions":       map[string]any{"vmServiceScrape": "operator.victoriametrics.com/v1"},
+					"commonLabels":      map[string]any{"shared": "base"},
+					"commonAnnotations": map[string]any{"shared-ann": "base"},
+					"vmServiceScrapes":  map[string]any{"stale": map[string]any{"name": "stale"}},
+					"vmRules":           map[string]any{"extra-rule": map[string]any{"name": "extra-rule"}},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("MapResources failed: %v", err)
+		}
+		if _, hasPrefix := res.Overlay["releasePrefix"]; hasPrefix {
+			t.Fatalf("VMServiceScrape must not trigger releasePrefix fallback: %#v", res.Overlay)
+		}
+		vm := res.Overlay["nuc-victoria-metrics"].(map[string]any)
+		scrapes := vm["vmServiceScrapes"].(map[string]any)
+
+		gotRel := scrapes["metrics"].(map[string]any)
+		if gotRel["name"] != "metrics" || gotRel["apiVersion"] != "operator.victoriametrics.com/v1beta1" {
+			t.Fatalf("unexpected release-scoped entry: %#v", gotRel)
+		}
+		if !reflect.DeepEqual(gotRel["labels"], map[string]any{"team": "pay"}) || !reflect.DeepEqual(gotRel["annotations"], map[string]any{"expr": "{{ $labels.app }}"}) {
+			t.Fatalf("unexpected labels/annotations: %#v", gotRel)
+		}
+		if gotPath := gotRel["spec"].(map[string]any)["endpoints"].([]any)[0].(map[string]any)["path"]; gotPath != "{{ $labels.app }}" {
+			t.Fatalf("spec must not escape template delimiters, got %q", gotPath)
+		}
+		gotCross := scrapes["monitoring-metrics"].(map[string]any)
+		if gotCross["name"] != "metrics" || gotCross["namespace"] != "monitoring" {
+			t.Fatalf("unexpected cross-namespace entry: %#v", gotCross)
+		}
+		if val, ok := scrapes["stale"]; !ok || val != nil {
+			t.Fatalf("expected stale vmServiceScrape nullified: %#v", scrapes)
+		}
+		if val, ok := vm["vmRules"].(map[string]any)["extra-rule"]; !ok || val != nil {
+			t.Fatalf("expected extraneous vmRule nullified: %#v", vm["vmRules"])
+		}
+	})
+
+	t.Run("disables unused base nuc-victoria-metrics without per-entry nulls", func(t *testing.T) {
+		t.Parallel()
+
+		res, err := MapResources([]*unstructured.Unstructured{makeDeployment("prototype-web", 1, "app", "nginx:1.27.5")}, MapOptions{
+			ReleaseName: "prototype",
+			Base: map[string]any{
+				"nuc-victoria-metrics": map[string]any{
+					"enabled":          true,
+					"vmServiceScrapes": map[string]any{"s": map[string]any{"name": "s"}},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("MapResources failed: %v", err)
+		}
+		if !reflect.DeepEqual(res.Overlay["nuc-victoria-metrics"], map[string]any{"enabled": false}) {
+			t.Fatalf("expected only enabled=false, got %#v", res.Overlay["nuc-victoria-metrics"])
+		}
+	})
+
+	t.Run("keeps container terminationMessagePolicy out of scope", func(t *testing.T) {
+		t.Parallel()
+
+		for _, policy := range []string{"File", "FallbackToLogsOnError"} {
+			dep := makeDeployment("prototype-web", 1, "app", "nginx:1.27.5")
+			containers, _, _ := unstructured.NestedSlice(dep.Object, "spec", "template", "spec", "containers")
+			containers[0].(map[string]any)["terminationMessagePolicy"] = policy
+			_ = unstructured.SetNestedSlice(dep.Object, containers, "spec", "template", "spec", "containers")
+
+			if _, err := MapResources([]*unstructured.Unstructured{dep}, MapOptions{ReleaseName: "prototype", Strict: true}); err == nil {
+				t.Fatalf("expected strict error for terminationMessagePolicy=%q", policy)
 			}
 		}
 	})

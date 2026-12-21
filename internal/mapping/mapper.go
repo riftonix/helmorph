@@ -214,6 +214,26 @@ func MapResources(resources []*unstructured.Unstructured, opts MapOptions) (*Map
 	mappedSubchartKeys := map[string]map[string]map[string]bool{}
 	decisions := make([]ResourceDecision, 0, len(pairs))
 
+	type subchartNameKey struct {
+		subchart string
+		section  string
+		name     string
+	}
+	subchartNameCounts := map[subchartNameKey]int{}
+	for _, p := range pairs {
+		if !p.rule.disambiguateKey {
+			continue
+		}
+		if _, forced := opts.ForceExtraDeploy[p.key]; forced {
+			continue
+		}
+		subchartNameCounts[subchartNameKey{
+			subchart: p.rule.subchart,
+			section:  p.rule.section,
+			name:     p.norm.GetName(),
+		}]++
+	}
+
 	type fallbackItem struct {
 		pair   resourcePair
 		reason string
@@ -273,6 +293,32 @@ func MapResources(resources []*unstructured.Unstructured, opts MapOptions) (*Map
 			if !ok {
 				secMap = map[string]any{}
 				subMap[section] = secMap
+			}
+			if p.rule.disambiguateKey {
+				nameCount := subchartNameCounts[subchartNameKey{
+					subchart: p.rule.subchart,
+					section:  section,
+					name:     p.norm.GetName(),
+				}]
+				if nameCount > 1 && p.norm.GetNamespace() != "" {
+					entryKey = p.norm.GetNamespace() + "-" + entryKey
+				}
+				if _, exists := secMap[entryKey]; exists {
+					baseKey := entryKey
+					if ns := p.norm.GetNamespace(); ns != "" && !strings.HasPrefix(baseKey, ns+"-") {
+						baseKey = ns + "-" + baseKey
+					} else if opts.RenderNamespace != "" && !strings.HasPrefix(baseKey, opts.RenderNamespace+"-") {
+						baseKey = opts.RenderNamespace + "-" + baseKey
+					}
+					candidate := baseKey
+					for i := 2; ; i++ {
+						if _, taken := secMap[candidate]; !taken {
+							break
+						}
+						candidate = fmt.Sprintf("%s-%d", baseKey, i)
+					}
+					entryKey = candidate
+				}
 			}
 			secMap[entryKey] = entry
 
@@ -392,12 +438,13 @@ func MapResources(resources []*unstructured.Unstructured, opts MapOptions) (*Map
 }
 
 type ruleSpec struct {
-	pkg           string
-	def           string
-	subchart      string
-	section       string
-	literalName   bool
-	escapeSpecTpl bool
+	pkg             string
+	def             string
+	subchart        string
+	section         string
+	literalName     bool
+	escapeSpecTpl   bool
+	disambiguateKey bool
 }
 
 func ruleForResource(res *unstructured.Unstructured) ruleSpec {
@@ -447,6 +494,16 @@ func ruleForResource(res *unstructured.Unstructured) ruleSpec {
 			section:       "httpRoutes",
 			literalName:   true,
 			escapeSpecTpl: true,
+		}
+	case apiVersion == "operator.victoriametrics.com/v1beta1" && kind == "VMServiceScrape":
+		return ruleSpec{
+			pkg:             "subcharts/nuc_victoria_metrics",
+			def:             "#MapVMServiceScrape",
+			subchart:        "nuc-victoria-metrics",
+			section:         "vmServiceScrapes",
+			literalName:     true,
+			escapeSpecTpl:   false,
+			disambiguateKey: true,
 		}
 	default:
 		return ruleSpec{}

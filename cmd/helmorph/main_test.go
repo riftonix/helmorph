@@ -137,6 +137,17 @@ metadata:
 spec:
   endpoints:
     - port: metrics
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: prototype-monitor
+  namespace: prod
+  annotations:
+    expr: "{{ $labels.app }}"
+spec:
+  endpoints:
+    - port: metrics
 NOTES:
 Installed!
 `

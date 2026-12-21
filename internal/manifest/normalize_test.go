@@ -277,4 +277,62 @@ func TestNormalizeResourceKindDefaults(t *testing.T) {
 			t.Fatal("expected non-default progressDeadlineSeconds 300 to be preserved")
 		}
 	})
+
+	t.Run("workload template namespace normalization", func(t *testing.T) {
+		t.Parallel()
+
+		jobWithNS := func(parentNS string, tmplNS any) *unstructured.Unstructured {
+			return &unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": "batch/v1",
+				"kind":       "Job",
+				"metadata":   map[string]any{"name": "migrate", "namespace": parentNS},
+				"spec": map[string]any{
+					"template": map[string]any{
+						"metadata": map[string]any{"name": "migrate", "namespace": tmplNS},
+						"spec":     map[string]any{"containers": []any{map[string]any{"name": "c", "image": "busybox:1.36"}}},
+					},
+				},
+			}}
+		}
+		for _, ns := range []any{"prod", "", nil} {
+			got := NormalizeResource(jobWithNS("prod", ns), "prod")
+			if _, hasMeta := got.Object["spec"].(map[string]any)["template"].(map[string]any)["metadata"]; hasMeta {
+				t.Fatalf("expected redundant template namespace %#v removed, got %#v", ns, got.Object)
+			}
+		}
+
+		// Non-matching template namespace and cross-namespace parent must be preserved.
+		if got := NormalizeResource(jobWithNS("prod", "other-ns"), "prod"); got.Object["spec"].(map[string]any)["template"].(map[string]any)["metadata"].(map[string]any)["namespace"] != "other-ns" {
+			t.Fatalf("expected non-matching template namespace preserved: %#v", got.Object)
+		}
+		if got := NormalizeResource(jobWithNS("other-ns", "prod"), "prod"); got.GetNamespace() != "other-ns" || got.Object["spec"].(map[string]any)["template"].(map[string]any)["metadata"].(map[string]any)["namespace"] != "prod" {
+			t.Fatalf("expected cross-namespace parent and template namespace preserved: %#v", got.Object)
+		}
+
+		// CronJob strips redundant release-namespace from both jobTemplate.metadata and template.metadata.
+		cj := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "batch/v1",
+			"kind":       "CronJob",
+			"metadata":   map[string]any{"name": "sync", "namespace": "prod"},
+			"spec": map[string]any{
+				"schedule": "0 * * * *",
+				"jobTemplate": map[string]any{
+					"metadata": map[string]any{"namespace": "prod"},
+					"spec": map[string]any{
+						"template": map[string]any{
+							"metadata": map[string]any{"namespace": "prod"},
+							"spec":     map[string]any{"containers": []any{map[string]any{"name": "c", "image": "busybox:1.36"}}},
+						},
+					},
+				},
+			},
+		}}
+		jt := NormalizeResource(cj, "prod").Object["spec"].(map[string]any)["jobTemplate"].(map[string]any)
+		if _, hasJT := jt["metadata"]; hasJT {
+			t.Fatalf("expected CronJob jobTemplate.metadata removed: %#v", jt)
+		}
+		if _, hasPod := jt["spec"].(map[string]any)["template"].(map[string]any)["metadata"]; hasPod {
+			t.Fatalf("expected CronJob pod template.metadata removed: %#v", jt)
+		}
+	})
 }

@@ -90,19 +90,20 @@ func NormalizeResource(src *unstructured.Unstructured, renderNamespace string) *
 	}
 
 	// Normalize kind-specific defaults and pod specs.
+	parentNamespace := out.GetNamespace()
 	switch {
 	case apiVersion == "apps/v1" && kind == "Deployment":
-		normalizeDeployment(out.Object)
+		normalizeDeployment(out.Object, parentNamespace, renderNamespace)
 	case apiVersion == "apps/v1" && (kind == "StatefulSet" || kind == "DaemonSet" || kind == "ReplicaSet"):
-		normalizeWorkloadTemplate(out.Object, "")
+		normalizeWorkloadTemplate(out.Object, "", parentNamespace, renderNamespace)
 	case apiVersion == "v1" && kind == "Pod":
 		if spec, ok := out.Object["spec"].(map[string]any); ok {
 			normalizePodSpec(spec)
 		}
 	case apiVersion == "batch/v1" && kind == "Job":
-		normalizeWorkloadTemplate(out.Object, resourceName)
+		normalizeWorkloadTemplate(out.Object, resourceName, parentNamespace, renderNamespace)
 	case apiVersion == "batch/v1" && kind == "CronJob":
-		normalizeCronJob(out.Object, resourceName)
+		normalizeCronJob(out.Object, resourceName, parentNamespace, renderNamespace)
 	case apiVersion == "v1" && kind == "Service":
 		normalizeService(out.Object)
 	case apiVersion == "networking.k8s.io/v1" && kind == "Ingress":
@@ -130,7 +131,18 @@ func normalizeNamespace(meta map[string]any, kind, renderNamespace string) {
 	}
 }
 
-func normalizeDeployment(obj map[string]any) {
+func normalizeRedundantNamespace(meta map[string]any, renderNamespace string) {
+	rawNS, exists := meta["namespace"]
+	if !exists {
+		return
+	}
+	ns, isString := rawNS.(string)
+	if rawNS == nil || (isString && (ns == "" || ns == renderNamespace)) {
+		delete(meta, "namespace")
+	}
+}
+
+func normalizeDeployment(obj map[string]any, parentNamespace, renderNamespace string) {
 	spec, ok := obj["spec"].(map[string]any)
 	if !ok {
 		return
@@ -138,10 +150,10 @@ func normalizeDeployment(obj map[string]any) {
 	if v, ok := spec["progressDeadlineSeconds"].(int64); ok && v == 600 {
 		delete(spec, "progressDeadlineSeconds")
 	}
-	normalizeWorkloadTemplate(obj, "")
+	normalizeWorkloadTemplate(obj, "", parentNamespace, renderNamespace)
 }
 
-func normalizeCronJob(obj map[string]any, resourceName string) {
+func normalizeCronJob(obj map[string]any, resourceName, parentNamespace, renderNamespace string) {
 	spec, ok := obj["spec"].(map[string]any)
 	if !ok {
 		return
@@ -150,10 +162,20 @@ func normalizeCronJob(obj map[string]any, resourceName string) {
 	if !ok {
 		return
 	}
-	normalizeWorkloadTemplate(jobTemplate, resourceName)
+	if meta, ok := jobTemplate["metadata"].(map[string]any); ok {
+		if parentNamespace == "" {
+			normalizeRedundantNamespace(meta, renderNamespace)
+		}
+		deleteEmptyMap(meta, "labels")
+		deleteEmptyMap(meta, "annotations")
+		if len(meta) == 0 {
+			delete(jobTemplate, "metadata")
+		}
+	}
+	normalizeWorkloadTemplate(jobTemplate, resourceName, parentNamespace, renderNamespace)
 }
 
-func normalizeWorkloadTemplate(parent map[string]any, defaultPodName string) {
+func normalizeWorkloadTemplate(parent map[string]any, defaultPodName, parentNamespace, renderNamespace string) {
 	spec, ok := parent["spec"].(map[string]any)
 	if !ok {
 		return
@@ -163,6 +185,9 @@ func normalizeWorkloadTemplate(parent map[string]any, defaultPodName string) {
 		return
 	}
 	if meta, ok := template["metadata"].(map[string]any); ok {
+		if parentNamespace == "" {
+			normalizeRedundantNamespace(meta, renderNamespace)
+		}
 		stripMapKeys(meta, "labels", nxsManagedLabels)
 		deleteEmptyMap(meta, "labels")
 		deleteEmptyMap(meta, "annotations")
