@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http/httptest"
 	"os"
@@ -667,4 +668,136 @@ func testDataPath(t *testing.T, name string) string {
 		t.Fatal(err)
 	}
 	return path
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("broken pipe") }
+
+func TestBasifyCLI(t *testing.T) {
+	t.Parallel()
+
+	writeFile := func(t *testing.T, dir, name, body string, mode os.FileMode) string {
+		t.Helper()
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(body), mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(p, mode); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	t.Run("help and argument validation", func(t *testing.T) {
+		t.Parallel()
+		code, help, stderr := runCLI([]string{"basify", "--help"}, nil)
+		if code != 0 || !strings.Contains(help, "--rewrite") || !strings.Contains(help, "<values1.yaml>") {
+			t.Fatalf("unexpected basify help: exit %d, stderr %q\n%s", code, stderr, help)
+		}
+
+		dir := t.TempDir()
+		a := writeFile(t, dir, "a.yaml", "a: 1\n", 0o600)
+		linkA := filepath.Join(dir, "link-a.yaml")
+		if err := os.Symlink(a, linkA); err != nil {
+			t.Fatal(err)
+		}
+		bad := writeFile(t, dir, "bad.yaml", "a: [broken\n", 0o600)
+
+		errCases := []struct {
+			name    string
+			args    []string
+			wantErr string
+		}{
+			{name: "zero args", args: []string{"basify"}, wantErr: "requires at least 2 arg"},
+			{name: "one arg", args: []string{"basify", a}, wantErr: "requires at least 2 arg"},
+			{name: "duplicate path", args: []string{"basify", a, a}, wantErr: "duplicate input file"},
+			{name: "duplicate relative alias", args: []string{"basify", a, filepath.Join(dir, ".", "a.yaml")}, wantErr: "duplicate input file"},
+			{name: "duplicate symlink", args: []string{"basify", a, linkA}, wantErr: "duplicate input file"},
+			{name: "directory input", args: []string{"basify", a, dir}, wantErr: "is a directory"},
+			{name: "malformed yaml", args: []string{"basify", a, bad}, wantErr: "parse values #2"},
+		}
+		for _, tc := range errCases {
+			code, stdout, stderr := runCLI(tc.args, nil)
+			if code == 0 || stdout != "" || !strings.Contains(stderr, tc.wantErr) {
+				t.Fatalf("%s: expected error %q, got exit %d stdout=%q stderr=%q", tc.name, tc.wantErr, code, stdout, stderr)
+			}
+		}
+	})
+
+	t.Run("default read-only mode leaves inputs untouched", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		origA := "foo: bar\nimg: a\n"
+		origB := "foo: bar\nimg: b\n"
+		origC := "foo: baz\nimg: c\n"
+		a := writeFile(t, dir, "a.yaml", origA, 0o640)
+		b := writeFile(t, dir, "b.yaml", origB, 0o640)
+		c := writeFile(t, dir, "c.yaml", origC, 0o640)
+
+		code, stdout, stderr := runCLI([]string{"basify", a, b, c}, nil)
+		if code != 0 || stderr != "" || stdout != "foo: bar\n" {
+			t.Fatalf("unexpected basify result: exit %d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		for path, want := range map[string]string{a: origA, b: origB, c: origC} {
+			got, _ := os.ReadFile(path)
+			if string(got) != want {
+				t.Fatalf("%s modified in read-only mode: got %q, want %q", path, got, want)
+			}
+		}
+	})
+
+	t.Run("rewrite mode strips common keys collapses empty maps and preserves permissions", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		a := writeFile(t, dir, "a.yaml", "deployments:\n  web:\n    replicas: 3\n    image: a\n", 0o640)
+		b := writeFile(t, dir, "b.yaml", "deployments:\n  web:\n    replicas: 3\n    image: b\n", 0o640)
+		c := writeFile(t, dir, "c.yaml", "deployments:\n  web:\n    replicas: 5\n    image: c\n", 0o640)
+
+		code, stdout, stderr := runCLI([]string{"basify", "--rewrite", a, b, c}, nil)
+		if code != 0 || stderr != "" || stdout != "deployments:\n  web:\n    replicas: 3\n" {
+			t.Fatalf("unexpected basify --rewrite result: exit %d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		wantFiles := map[string]string{
+			a: "deployments:\n  web:\n    image: a\n",
+			b: "deployments:\n  web:\n    image: b\n",
+			c: "deployments:\n  web:\n    image: c\n    replicas: 5\n",
+		}
+		for path, want := range wantFiles {
+			got, _ := os.ReadFile(path)
+			if string(got) != want {
+				t.Fatalf("%s mismatch:\ngot:\n%s\nwant:\n%s", path, got, want)
+			}
+			info, err := os.Stat(path)
+			if err != nil || info.Mode().Perm() != 0o640 {
+				t.Fatalf("%s mode = %v (err=%v), want 0640", path, info.Mode().Perm(), err)
+			}
+		}
+	})
+
+	t.Run("rewrite writes empty mapping for identical files and skips rewrite on stdout error", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		a := writeFile(t, dir, "a.yaml", "foo: bar\n", 0o600)
+		b := writeFile(t, dir, "b.yaml", "foo: bar\n", 0o600)
+
+		var stderr bytes.Buffer
+		code := Run(context.Background(), []string{"basify", "--rewrite", a, b}, nil, failingWriter{}, &stderr)
+		if code == 0 || !strings.Contains(stderr.String(), "write base values") {
+			t.Fatalf("expected stdout write failure, got exit %d stderr=%q", code, stderr.String())
+		}
+		if got, _ := os.ReadFile(a); string(got) != "foo: bar\n" {
+			t.Fatalf("input file was modified after stdout write failure: %q", got)
+		}
+
+		code, stdout, stderrStr := runCLI([]string{"basify", "--rewrite", a, b}, nil)
+		if code != 0 || stderrStr != "" || stdout != "foo: bar\n" {
+			t.Fatalf("unexpected basify --rewrite identical result: exit %d stdout=%q stderr=%q", code, stdout, stderrStr)
+		}
+		for _, p := range []string{a, b} {
+			if got, _ := os.ReadFile(p); string(got) != "{}\n" {
+				t.Fatalf("%s = %q, want \"{}\n\"", p, got)
+			}
+		}
+	})
 }
