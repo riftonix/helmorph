@@ -85,7 +85,7 @@ func newRootCmd(loader *ocichart.Loader, isTTY func(io.Reader) bool) *cobra.Comm
 		SilenceErrors: true,
 	}
 	cmd.CompletionOptions.DisableDefaultCmd = true
-	cmd.AddCommand(newConvertCmd(loader, isTTY), newVerifyCmd(loader, isTTY))
+	cmd.AddCommand(newConvertCmd(loader, isTTY), newVerifyCmd(loader, isTTY), newBasifyCmd())
 	return cmd
 }
 
