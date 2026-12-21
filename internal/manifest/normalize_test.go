@@ -277,4 +277,136 @@ func TestNormalizeResourceKindDefaults(t *testing.T) {
 			t.Fatal("expected non-default progressDeadlineSeconds 300 to be preserved")
 		}
 	})
+
+	t.Run("redundant release-scoped template namespace stripped across workloads", func(t *testing.T) {
+		t.Parallel()
+
+		for _, tc := range []struct {
+			name string
+			ns   any
+		}{
+			{name: "matching release namespace", ns: "prod"},
+			{name: "empty string", ns: ""},
+			{name: "null", ns: nil},
+		} {
+			job := &unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": "batch/v1",
+				"kind":       "Job",
+				"metadata": map[string]any{
+					"name":      "prototype-migrate",
+					"namespace": "prod",
+					"annotations": map[string]any{
+						"helm.sh/hook": "pre-upgrade",
+					},
+				},
+				"spec": map[string]any{
+					"template": map[string]any{
+						"metadata": map[string]any{
+							"name":      "prototype-migrate",
+							"namespace": tc.ns,
+						},
+						"spec": map[string]any{
+							"containers": []any{map[string]any{"name": "migrate", "image": "busybox:1.36"}},
+						},
+					},
+				},
+			}}
+			gotJob := NormalizeResource(job, "prod")
+			if _, hasMeta := gotJob.Object["spec"].(map[string]any)["template"].(map[string]any)["metadata"]; hasMeta {
+				t.Fatalf("%s: expected empty Job template.metadata to be removed, got %#v", tc.name, gotJob.Object)
+			}
+		}
+
+		dep := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "apps/v1",
+			"kind":       "Deployment",
+			"metadata":   map[string]any{"name": "prototype-web", "namespace": "prod"},
+			"spec": map[string]any{
+				"template": map[string]any{
+					"metadata": map[string]any{
+						"namespace": "prod",
+						"labels":    map[string]any{"app": "web"},
+					},
+					"spec": map[string]any{
+						"containers": []any{map[string]any{"name": "web", "image": "nginx:1.27.5"}},
+					},
+				},
+			},
+		}}
+		gotDep := NormalizeResource(dep, "prod")
+		depTmplMeta := gotDep.Object["spec"].(map[string]any)["template"].(map[string]any)["metadata"].(map[string]any)
+		if _, hasNS := depTmplMeta["namespace"]; hasNS {
+			t.Fatalf("expected Deployment template.metadata.namespace stripped, got %#v", depTmplMeta)
+		}
+
+		cj := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "batch/v1",
+			"kind":       "CronJob",
+			"metadata":   map[string]any{"name": "prototype-sync", "namespace": "prod"},
+			"spec": map[string]any{
+				"schedule": "0 * * * *",
+				"jobTemplate": map[string]any{
+					"metadata": map[string]any{"namespace": "prod"},
+					"spec": map[string]any{
+						"template": map[string]any{
+							"metadata": map[string]any{"namespace": "prod"},
+							"spec": map[string]any{
+								"containers": []any{map[string]any{"name": "sync", "image": "busybox:1.36"}},
+							},
+						},
+					},
+				},
+			},
+		}}
+		gotCJ := NormalizeResource(cj, "prod")
+		jt := gotCJ.Object["spec"].(map[string]any)["jobTemplate"].(map[string]any)
+		if _, hasJTMeta := jt["metadata"]; hasJTMeta {
+			t.Fatalf("expected empty CronJob jobTemplate.metadata removed, got %#v", jt["metadata"])
+		}
+		if _, hasPodMeta := jt["spec"].(map[string]any)["template"].(map[string]any)["metadata"]; hasPodMeta {
+			t.Fatalf("expected empty CronJob pod template.metadata removed, got %#v", jt["spec"])
+		}
+	})
+
+	t.Run("non-matching template namespace and cross-namespace parent preserved", func(t *testing.T) {
+		t.Parallel()
+
+		mismatch := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "batch/v1",
+			"kind":       "Job",
+			"metadata":   map[string]any{"name": "prototype-migrate", "namespace": "prod"},
+			"spec": map[string]any{
+				"template": map[string]any{
+					"metadata": map[string]any{"namespace": "other-ns"},
+					"spec": map[string]any{
+						"containers": []any{map[string]any{"name": "migrate", "image": "busybox:1.36"}},
+					},
+				},
+			},
+		}}
+		gotMismatch := NormalizeResource(mismatch, "prod")
+		tmplMeta := gotMismatch.Object["spec"].(map[string]any)["template"].(map[string]any)["metadata"].(map[string]any)
+		if tmplMeta["namespace"] != "other-ns" {
+			t.Fatalf("expected non-matching template namespace preserved, got %#v", tmplMeta)
+		}
+
+		crossParent := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "batch/v1",
+			"kind":       "Job",
+			"metadata":   map[string]any{"name": "prototype-migrate", "namespace": "other-ns"},
+			"spec": map[string]any{
+				"template": map[string]any{
+					"metadata": map[string]any{"namespace": "prod"},
+					"spec": map[string]any{
+						"containers": []any{map[string]any{"name": "migrate", "image": "busybox:1.36"}},
+					},
+				},
+			},
+		}}
+		gotCross := NormalizeResource(crossParent, "prod")
+		crossTmplMeta := gotCross.Object["spec"].(map[string]any)["template"].(map[string]any)["metadata"].(map[string]any)
+		if gotCross.GetNamespace() != "other-ns" || crossTmplMeta["namespace"] != "prod" {
+			t.Fatalf("expected cross-namespace parent and template namespace preserved, got ns=%q tmpl=%#v", gotCross.GetNamespace(), crossTmplMeta)
+		}
+	})
 }
