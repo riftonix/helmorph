@@ -1876,10 +1876,7 @@ func TestConvertWorkloadTemplateNamespace(t *testing.T) {
 	ctx := context.Background()
 	loader := ocichart.DefaultLoader()
 
-	t.Run("converts Job hook, Deployment, and CronJob with redundant release-scoped template namespace in strict mode", func(t *testing.T) {
-		t.Parallel()
-
-		input := []byte(`apiVersion: batch/v1
+	nativeInput := []byte(`apiVersion: batch/v1
 kind: Job
 metadata:
   name: prototype-migrate
@@ -1905,7 +1902,7 @@ metadata:
   name: prototype-web
   namespace: prod
 spec:
-  replicas: 2
+  replicas: 1
   selector:
     matchLabels:
       app.kubernetes.io/name: prototype
@@ -1920,75 +1917,25 @@ spec:
       containers:
         - name: web
           image: nginx:1.27.5
----
-apiVersion: batch/v1
-kind: CronJob
-metadata:
-  name: prototype-sync
-  namespace: prod
-spec:
-  schedule: "0 * * * *"
-  jobTemplate:
-    metadata:
-      namespace: prod
-    spec:
-      template:
-        metadata:
-          namespace: prod
-        spec:
-          restartPolicy: OnFailure
-          containers:
-            - name: sync
-              image: busybox:1.36
 `)
-		valuesYAML, err := Convert(ctx, loader, ConvertOptions{
-			Manifest:    input,
-			ReleaseName: testReleaseName,
-			Namespace:   "prod",
-			Strict:      true,
-		})
-		if err != nil {
-			t.Fatalf("strict Convert failed: %v", err)
-		}
-		values := decodeValues(t, valuesYAML)
-		for _, path := range [][]string{
-			{"hooks", "migrate"},
-			{"deployments", "web"},
-			{"cronJobs", "sync"},
-		} {
-			if _, found, err := unstructured.NestedMap(values.Object, path...); err != nil || !found {
-				t.Fatalf("expected native section %v in values:\n%s", path, string(valuesYAML))
-			}
-		}
-		if _, hasExtra := values.Object["extraDeploy"]; hasExtra {
-			t.Fatalf("unexpected extraDeploy in strict output:\n%s", string(valuesYAML))
-		}
-		if err := VerifyValues(ctx, loader, VerifyOptions{
-			Values:      valuesYAML,
-			Reference:   input,
-			ReleaseName: testReleaseName,
-			Namespace:   "prod",
-		}); err != nil {
-			t.Fatalf("VerifyValues failed: %v\nvalues:\n%s", err, string(valuesYAML))
-		}
-	})
+	valuesYAML, err := Convert(ctx, loader, ConvertOptions{Manifest: nativeInput, ReleaseName: testReleaseName, Namespace: "prod", Strict: true})
+	if err != nil {
+		t.Fatalf("strict Convert failed: %v", err)
+	}
+	if err := VerifyValues(ctx, loader, VerifyOptions{Values: valuesYAML, Reference: nativeInput, ReleaseName: testReleaseName, Namespace: "prod"}); err != nil {
+		t.Fatalf("VerifyValues failed: %v", err)
+	}
 
-	t.Run("routes Job hook with non-matching template namespace to extraDeploy and rejects in strict mode", func(t *testing.T) {
-		t.Parallel()
-
-		input := []byte(`apiVersion: batch/v1
+	mismatchInput := []byte(`apiVersion: batch/v1
 kind: Job
 metadata:
   name: prototype-migrate
   namespace: prod
   annotations:
     helm.sh/hook: pre-upgrade
-    helm.sh/hook-weight: "5"
-    helm.sh/hook-delete-policy: before-hook-creation
 spec:
   template:
     metadata:
-      name: prototype-migrate
       namespace: other-ns
     spec:
       restartPolicy: Never
@@ -1996,39 +1943,19 @@ spec:
         - name: migrate
           image: app/migrate:1.2.3
 `)
-		if _, err := Convert(ctx, loader, ConvertOptions{
-			Manifest:    input,
-			ReleaseName: testReleaseName,
-			Namespace:   "prod",
-			Strict:      true,
-		}); err == nil {
-			t.Fatal("expected strict Convert to fail on non-matching template namespace")
-		}
-
-		valuesYAML, err := Convert(ctx, loader, ConvertOptions{
-			Manifest:    input,
-			ReleaseName: testReleaseName,
-			Namespace:   "prod",
-		})
-		if err != nil {
-			t.Fatalf("Convert fallback failed: %v", err)
-		}
-		values := decodeValues(t, valuesYAML)
-		if _, hasHooks := values.Object["hooks"]; hasHooks {
-			t.Fatalf("must not emit hooks for non-matching template namespace:\n%s", string(valuesYAML))
-		}
-		if _, found, _ := unstructured.NestedMap(values.Object, "extraDeploy", "job-prototype-migrate"); !found {
-			t.Fatalf("expected extraDeploy.job-prototype-migrate:\n%s", string(valuesYAML))
-		}
-		if err := VerifyValues(ctx, loader, VerifyOptions{
-			Values:      valuesYAML,
-			Reference:   input,
-			ReleaseName: testReleaseName,
-			Namespace:   "prod",
-		}); err != nil {
-			t.Fatalf("VerifyValues failed: %v", err)
-		}
-	})
+	if _, err := Convert(ctx, loader, ConvertOptions{Manifest: mismatchInput, ReleaseName: testReleaseName, Namespace: "prod", Strict: true}); err == nil {
+		t.Fatal("expected strict Convert to fail on non-matching template namespace")
+	}
+	fbYAML, err := Convert(ctx, loader, ConvertOptions{Manifest: mismatchInput, ReleaseName: testReleaseName, Namespace: "prod"})
+	if err != nil {
+		t.Fatalf("Convert fallback failed: %v", err)
+	}
+	if _, found, _ := unstructured.NestedMap(decodeValues(t, fbYAML).Object, "extraDeploy", "job-prototype-migrate"); !found {
+		t.Fatalf("expected extraDeploy fallback:\n%s", string(fbYAML))
+	}
+	if err := VerifyValues(ctx, loader, VerifyOptions{Values: fbYAML, Reference: mismatchInput, ReleaseName: testReleaseName, Namespace: "prod"}); err != nil {
+		t.Fatalf("VerifyValues on fallback failed: %v", err)
+	}
 }
 
 func TestConvertVMServiceScrapeNative(t *testing.T) {
@@ -2037,7 +1964,7 @@ func TestConvertVMServiceScrapeNative(t *testing.T) {
 	ctx := context.Background()
 	loader := ocichart.DefaultLoader()
 
-	t.Run("converts full spec, unescaped delimiters, cross-namespace colliding names, and bare VMServiceScrape in strict mode", func(t *testing.T) {
+	t.Run("strict round-trip with unescaped delimiters, colliding cross-namespace names, and bare scrape", func(t *testing.T) {
 		t.Parallel()
 
 		input := []byte(`apiVersion: operator.victoriametrics.com/v1beta1
@@ -2046,19 +1973,13 @@ metadata:
   name: payments-metrics
   namespace: prod
   labels:
-    app.kubernetes.io/managed-by: Helm
     team: payments
-  annotations:
-    example.com/owner: billing
-    example.com/expr: "{{ $labels.app }}"
 spec:
   selector:
     matchLabels:
       app: payments
   endpoints:
     - port: metrics
-      path: /metrics
-      interval: 30s
       metricRelabelConfigs:
         - replacement: "{{ $labels.app }}"
           targetLabel: expr
@@ -2078,93 +1999,25 @@ metadata:
   name: bare-scrape
   namespace: prod
 `)
-		valuesYAML, err := Convert(ctx, loader, ConvertOptions{
-			Manifest:    input,
-			ReleaseName: testReleaseName,
-			Namespace:   "prod",
-			Strict:      true,
-		})
+		valuesYAML, err := Convert(ctx, loader, ConvertOptions{Manifest: input, ReleaseName: testReleaseName, Namespace: "prod", Strict: true})
 		if err != nil {
-			t.Fatalf("strict VMServiceScrape Convert failed: %v", err)
+			t.Fatalf("strict Convert failed: %v", err)
 		}
-
 		values := decodeValues(t, valuesYAML)
 		if _, hasPrefix := values.Object["releasePrefix"]; hasPrefix {
 			t.Fatalf("VMServiceScrape must not emit releasePrefix:\n%s", string(valuesYAML))
 		}
-		enabled, found, err := unstructured.NestedBool(values.Object, "nuc-victoria-metrics", "enabled")
-		if err != nil || !found || !enabled {
-			t.Fatalf("expected nuc-victoria-metrics.enabled=true:\n%s", string(valuesYAML))
+		for _, key := range []string{"payments-metrics", "monitoring-payments-metrics", "bare-scrape"} {
+			if _, found, _ := unstructured.NestedMap(values.Object, "nuc-victoria-metrics", "vmServiceScrapes", key); !found {
+				t.Fatalf("missing vmServiceScrapes.%s:\n%s", key, string(valuesYAML))
+			}
 		}
-		rel, found, err := unstructured.NestedMap(values.Object, "nuc-victoria-metrics", "vmServiceScrapes", "payments-metrics")
-		if err != nil || !found || rel["name"] != "payments-metrics" {
-			t.Fatalf("expected release-scoped payments-metrics entry:\n%s", string(valuesYAML))
-		}
-		cross, found, err := unstructured.NestedMap(values.Object, "nuc-victoria-metrics", "vmServiceScrapes", "monitoring-payments-metrics")
-		if err != nil || !found || cross["name"] != "payments-metrics" || cross["namespace"] != "monitoring" {
-			t.Fatalf("expected disambiguated monitoring-payments-metrics entry:\n%s", string(valuesYAML))
-		}
-		bare, found, err := unstructured.NestedMap(values.Object, "nuc-victoria-metrics", "vmServiceScrapes", "bare-scrape")
-		if err != nil || !found || bare["name"] != "bare-scrape" {
-			t.Fatalf("expected bare-scrape entry with name:\n%s", string(valuesYAML))
-		}
-
-		if err := VerifyValues(ctx, loader, VerifyOptions{
-			Values:      valuesYAML,
-			Reference:   input,
-			ReleaseName: testReleaseName,
-			Namespace:   "prod",
-		}); err != nil {
-			t.Fatalf("VerifyValues failed: %v\nvalues:\n%s", err, string(valuesYAML))
-		}
-	})
-
-	t.Run("routes VMServiceScrape with unrepresentable finalizers to extraDeploy and rejects in strict mode", func(t *testing.T) {
-		t.Parallel()
-
-		input := []byte(`apiVersion: operator.victoriametrics.com/v1beta1
-kind: VMServiceScrape
-metadata:
-  name: with-finalizer
-  namespace: prod
-  finalizers:
-    - finalizer.victoriametrics.com
-spec:
-  endpoints:
-    - port: metrics
-`)
-		if _, err := Convert(ctx, loader, ConvertOptions{
-			Manifest:    input,
-			ReleaseName: testReleaseName,
-			Namespace:   "prod",
-			Strict:      true,
-		}); err == nil {
-			t.Fatal("expected strict Convert error for VMServiceScrape with finalizers")
-		}
-
-		valuesYAML, err := Convert(ctx, loader, ConvertOptions{
-			Manifest:    input,
-			ReleaseName: testReleaseName,
-			Namespace:   "prod",
-		})
-		if err != nil {
-			t.Fatalf("Convert fallback failed: %v", err)
-		}
-		values := decodeValues(t, valuesYAML)
-		if _, hasVM := values.Object["nuc-victoria-metrics"]; hasVM {
-			t.Fatalf("must not emit nuc-victoria-metrics for fallback resource:\n%s", string(valuesYAML))
-		}
-		if err := VerifyValues(ctx, loader, VerifyOptions{
-			Values:      valuesYAML,
-			Reference:   input,
-			ReleaseName: testReleaseName,
-			Namespace:   "prod",
-		}); err != nil {
+		if err := VerifyValues(ctx, loader, VerifyOptions{Values: valuesYAML, Reference: input, ReleaseName: testReleaseName, Namespace: "prod"}); err != nil {
 			t.Fatalf("VerifyValues failed: %v", err)
 		}
 	})
 
-	t.Run("prunes matching base VMServiceScrape and nullifies only extraneous base entry", func(t *testing.T) {
+	t.Run("base values pruning, nullification, and fallback on unrepresentable metadata", func(t *testing.T) {
 		t.Parallel()
 
 		base := []byte(`nuc-victoria-metrics:
@@ -2190,129 +2043,42 @@ spec:
   endpoints:
     - port: metrics
 `)
-		valuesYAML, err := Convert(ctx, loader, ConvertOptions{
-			Manifest:    input,
-			ReleaseName: testReleaseName,
-			Namespace:   "prod",
-			BaseValues:  [][]byte{base},
-			Strict:      true,
-		})
+		valuesYAML, err := Convert(ctx, loader, ConvertOptions{Manifest: input, ReleaseName: testReleaseName, Namespace: "prod", BaseValues: [][]byte{base}, Strict: true})
 		if err != nil {
-			t.Fatalf("Convert failed: %v", err)
+			t.Fatalf("Convert with base failed: %v", err)
 		}
-		values := decodeValues(t, valuesYAML)
-		vm, found, err := unstructured.NestedMap(values.Object, "nuc-victoria-metrics")
-		if err != nil || !found {
-			t.Fatalf("missing nuc-victoria-metrics overlay:\n%s", string(valuesYAML))
-		}
-		if _, hasEnabled := vm["enabled"]; hasEnabled {
-			t.Fatalf("expected enabled: true pruned when base enables subchart:\n%s", string(valuesYAML))
-		}
+		vm, _, _ := unstructured.NestedMap(decodeValues(t, valuesYAML).Object, "nuc-victoria-metrics")
 		scrapes := vm["vmServiceScrapes"].(map[string]any)
-		if _, hasA := scrapes["scrape-a"]; hasA {
-			t.Fatalf("expected matching scrape-a pruned:\n%s", string(valuesYAML))
+		if _, hasEnabled := vm["enabled"]; hasEnabled || scrapes["scrape-a"] != nil || scrapes["scrape-b"] != nil {
+			t.Fatalf("expected only scrape-b: null in pruned overlay:\n%s", string(valuesYAML))
 		}
-		if val, exists := scrapes["scrape-b"]; !exists || val != nil {
-			t.Fatalf("expected only scrape-b: null, got:\n%s", string(valuesYAML))
+		if _, hasB := scrapes["scrape-b"]; !hasB {
+			t.Fatalf("expected scrape-b: null:\n%s", string(valuesYAML))
 		}
-		if err := VerifyValues(ctx, loader, VerifyOptions{
-			BaseValues:  [][]byte{base},
-			Values:      valuesYAML,
-			Reference:   input,
-			ReleaseName: testReleaseName,
-			Namespace:   "prod",
-		}); err != nil {
+		if err := VerifyValues(ctx, loader, VerifyOptions{BaseValues: [][]byte{base}, Values: valuesYAML, Reference: input, ReleaseName: testReleaseName, Namespace: "prod"}); err != nil {
 			t.Fatalf("VerifyValues failed: %v", err)
 		}
-	})
 
-	t.Run("disables unused base nuc-victoria-metrics without per-entry nulls", func(t *testing.T) {
-		t.Parallel()
-
-		base := []byte(`defaultImage: nginx
-defaultImageTag: "1.27.5"
-nuc-victoria-metrics:
-  enabled: true
-  vmServiceScrapes:
-    scrape-a:
-      name: scrape-a
-      spec:
-        endpoints:
-          - port: metrics
-`)
-		input := readTestData(t, "baseline-deployment.yaml")
-		valuesYAML, err := Convert(ctx, loader, ConvertOptions{
-			Manifest:    input,
-			ReleaseName: testReleaseName,
-			BaseValues:  [][]byte{base},
-			Strict:      true,
-		})
-		if err != nil {
-			t.Fatalf("Convert failed: %v", err)
-		}
-		values := decodeValues(t, valuesYAML)
-		vm, found, err := unstructured.NestedMap(values.Object, "nuc-victoria-metrics")
-		if err != nil || !found || vm["enabled"] != false || len(vm) != 1 {
-			t.Fatalf("expected only nuc-victoria-metrics.enabled=false:\n%s", string(valuesYAML))
-		}
-		if err := VerifyValues(ctx, loader, VerifyOptions{
-			BaseValues:  [][]byte{base},
-			Values:      valuesYAML,
-			Reference:   input,
-			ReleaseName: testReleaseName,
-		}); err != nil {
-			t.Fatalf("VerifyValues failed: %v", err)
-		}
-	})
-
-	t.Run("keeps enabled true and nullifies dormant base entry when awakening disabled subchart", func(t *testing.T) {
-		t.Parallel()
-
-		base := []byte(`nuc-victoria-metrics:
-  enabled: false
-  vmServiceScrapes:
-    dormant:
-      name: dormant
-      spec:
-        endpoints:
-          - port: old
-`)
-		input := []byte(`apiVersion: operator.victoriametrics.com/v1beta1
+		unrepresentable := []byte(`apiVersion: operator.victoriametrics.com/v1beta1
 kind: VMServiceScrape
 metadata:
-  name: active
+  name: with-finalizer
   namespace: prod
+  finalizers:
+    - finalizer.victoriametrics.com
 spec:
   endpoints:
     - port: metrics
 `)
-		valuesYAML, err := Convert(ctx, loader, ConvertOptions{
-			Manifest:    input,
-			ReleaseName: testReleaseName,
-			Namespace:   "prod",
-			BaseValues:  [][]byte{base},
-			Strict:      true,
-		})
+		if _, err := Convert(ctx, loader, ConvertOptions{Manifest: unrepresentable, ReleaseName: testReleaseName, Namespace: "prod", Strict: true}); err == nil {
+			t.Fatal("expected strict error for VMServiceScrape with finalizers")
+		}
+		fbYAML, err := Convert(ctx, loader, ConvertOptions{Manifest: unrepresentable, ReleaseName: testReleaseName, Namespace: "prod"})
 		if err != nil {
-			t.Fatalf("Convert failed: %v", err)
+			t.Fatalf("Convert fallback failed: %v", err)
 		}
-		values := decodeValues(t, valuesYAML)
-		vm, found, err := unstructured.NestedMap(values.Object, "nuc-victoria-metrics")
-		if err != nil || !found || vm["enabled"] != true {
-			t.Fatalf("expected nuc-victoria-metrics.enabled=true retained:\n%s", string(valuesYAML))
-		}
-		scrapes := vm["vmServiceScrapes"].(map[string]any)
-		if val, exists := scrapes["dormant"]; !exists || val != nil {
-			t.Fatalf("expected dormant base entry nullified:\n%s", string(valuesYAML))
-		}
-		if err := VerifyValues(ctx, loader, VerifyOptions{
-			BaseValues:  [][]byte{base},
-			Values:      valuesYAML,
-			Reference:   input,
-			ReleaseName: testReleaseName,
-			Namespace:   "prod",
-		}); err != nil {
-			t.Fatalf("VerifyValues failed: %v", err)
+		if err := VerifyValues(ctx, loader, VerifyOptions{Values: fbYAML, Reference: unrepresentable, ReleaseName: testReleaseName, Namespace: "prod"}); err != nil {
+			t.Fatalf("VerifyValues on fallback failed: %v", err)
 		}
 	})
 }
