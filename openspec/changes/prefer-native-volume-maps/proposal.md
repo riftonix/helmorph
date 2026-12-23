@@ -18,7 +18,7 @@ Implement after `upgrade-nxs-chart-3-2-6`. Handle local representation choices a
 ### Non-Goals
 
 - Run a separate map optimization after a candidate has verified.
-- Rewrite shared volume or mount lists across consumers. That belongs to the separate base-values reconciliation change.
+- Add new reconciliation of shared volume or mount lists across consumers. Existing family-list clears remain available; new shared-list adjustments belong to [Reconcile Inherited Volume and Mount Lists](../reconcile-inherited-volume-lists/proposal.md).
 
 ## Capabilities
 
