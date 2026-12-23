@@ -12,7 +12,7 @@ import (
 
 	"github.com/riftonix/helmorph/internal/manifest"
 	"github.com/riftonix/helmorph/internal/ocichart"
-	yamlv3 "go.yaml.in/yaml/v3"
+	"go.yaml.in/yaml/v4"
 	chart "helm.sh/helm/v4/pkg/chart/v2"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
@@ -317,7 +317,7 @@ ingresses:
 				}
 			case "Deployment":
 				tols, _, _ := unstructured.NestedSlice(r.Object, "spec", "template", "spec", "tolerations")
-				raw, _ := yamlv3.Marshal(tols)
+				raw, _ := yaml.Marshal(tols)
 				if r.GetName() == "prototype-web" {
 					sawLocalTol = strings.Contains(string(raw), "prototype-local")
 				}
@@ -389,9 +389,9 @@ hooks:
 
 func assertNoDuplicateYAMLKeys(t *testing.T, raw []byte) {
 	t.Helper()
-	dec := yamlv3.NewDecoder(bytes.NewReader(raw))
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	for {
-		var doc yamlv3.Node
+		var doc yaml.Node
 		err := dec.Decode(&doc)
 		if errors.Is(err, io.EOF) {
 			return
@@ -403,9 +403,9 @@ func assertNoDuplicateYAMLKeys(t *testing.T, raw []byte) {
 	}
 }
 
-func checkNodeDuplicateKeys(t *testing.T, n *yamlv3.Node) {
+func checkNodeDuplicateKeys(t *testing.T, n *yaml.Node) {
 	t.Helper()
-	if n.Kind == yamlv3.MappingNode {
+	if n.Kind == yaml.MappingNode {
 		seen := map[string]bool{}
 		for i := 0; i+1 < len(n.Content); i += 2 {
 			k := n.Content[i].Value
