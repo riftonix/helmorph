@@ -8,7 +8,7 @@ require (
 	github.com/google/renameio/v2 v2.0.2
 	github.com/opencontainers/image-spec v1.1.1
 	github.com/spf13/cobra v1.10.2
-	go.yaml.in/yaml/v3 v3.0.6
+	go.yaml.in/yaml/v4 v4.0.0
 	go.yaml.in/yaml/v4 v4.0.0
 	golang.org/x/sys v0.51.0
 	helm.sh/helm/v4 v4.3.3
