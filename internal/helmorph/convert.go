@@ -26,7 +26,7 @@ type ConvertOptions struct {
 }
 
 // Convert generates verified NXS overlay values for all resources in opts.Manifest.
-// Resources unsupported by NXS 3.2.5 or failing render verification automatically
+// Resources unsupported by the pinned NXS chart or failing render verification automatically
 // fall back to extraDeploy unless opts.Strict is true.
 func Convert(ctx context.Context, loader *ocichart.Loader, opts ConvertOptions) ([]byte, error) {
 	loaded, err := loader.Load(ctx, opts.Source)

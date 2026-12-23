@@ -9,7 +9,7 @@ import "list"
 	annotations?: {[string]: string} | null
 }
 
-// #StrictSelector accepts only matchLabels (NXS 3.2.5 does not support matchExpressions).
+// #StrictSelector accepts only matchLabels (nxs-universal-chart does not support matchExpressions).
 #StrictSelector: close({
 	matchLabels: [string]: string
 })
@@ -92,8 +92,8 @@ import "list"
 }
 
 // #MapStatefulSet maps apps/v1 StatefulSet to NXS statefulSets.<key>.
-// Note: NXS 3.2.5 statefulset.yml does not render updateStrategy or podManagementPolicy;
-// those fields fail closed validation and route to extraDeploy.
+// Note: nxs-universal-chart statefulset.yml does not render updateStrategy;
+// that field fails closed validation and routes to extraDeploy.
 #MapStatefulSet: {
 	ctx: #Context
 	in: close({
@@ -103,6 +103,7 @@ import "list"
 		spec: close({
 			replicas?:             int
 			serviceName?:          string
+			podManagementPolicy?:  string
 			minReadySeconds?:      int
 			revisionHistoryLimit?: int
 			selector?:             #StrictSelector
@@ -159,6 +160,11 @@ import "list"
 					if _svcKey != key {
 						serviceName: _svcKey
 					}
+				}
+			}
+			if k == "podManagementPolicy" {
+				if v != "" {
+					podManagementPolicy: v
 				}
 			}
 			if k == "minReadySeconds" {
@@ -279,7 +285,7 @@ import "list"
 	}
 }
 
-// #JobSpecInput strictly enumerates batch/v1 Job spec fields supported by NXS 3.2.5.
+// #JobSpecInput strictly enumerates batch/v1 Job spec fields supported by nxs-universal-chart.
 #JobSpecInput: close({
 	parallelism?:             int
 	completions?:             int

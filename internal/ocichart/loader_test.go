@@ -21,17 +21,18 @@ import (
 	helmregistry "helm.sh/helm/v4/pkg/registry"
 )
 
-const testChartConfig = `{"name":"nxs-universal-chart","version":"3.2.5"}`
+var testChartConfig = fmt.Sprintf(`{"name":%q,"version":%q}`, SupportedChartName, SupportedChartVersion)
 
 func TestParseSource(t *testing.T) {
 	t.Parallel()
 
+	tag := ":" + SupportedChartVersion
 	valid := map[string]string{
-		"":                            "oci://registry.nixys.ru/nuc/nxs-universal-chart:3.2.5",
-		DefaultChartSource:            DefaultChartSource + ":3.2.5",
-		DefaultChartSource + ":3.2.5": DefaultChartSource + ":3.2.5",
-		"oci://registry.example.com:5000/charts/appchart":  "oci://registry.example.com:5000/charts/appchart:3.2.5",
-		"oci://registry.example.com/charts/appchart:3.2.5": "oci://registry.example.com/charts/appchart:3.2.5",
+		"":                       DefaultChartSource + tag,
+		DefaultChartSource:       DefaultChartSource + tag,
+		DefaultChartSource + tag: DefaultChartSource + tag,
+		"oci://registry.example.com:5000/charts/appchart":  "oci://registry.example.com:5000/charts/appchart" + tag,
+		"oci://registry.example.com/charts/appchart" + tag: "oci://registry.example.com/charts/appchart" + tag,
 	}
 	for input, expected := range valid {
 		actual, err := ParseSource(input)
@@ -44,10 +45,10 @@ func TestParseSource(t *testing.T) {
 
 	invalid := []string{
 		" ", "chart.tgz", "https://registry.example.com/charts/appchart",
-		"oci://", "oci://registry.example.com", "oci://registry.example.com/app:3.2.0",
+		"oci://", "oci://registry.example.com", "oci://registry.example.com/app:3.2.0", "oci://registry.example.com/app:3.2.5",
 		"oci://user:password@registry.example.com/app", "oci://registry.example.com/app@sha256:abc",
-		"oci://registry.example.com/app?version=3.2.5", "oci://registry.example.com/app#tag",
-		"oci://registry.example.com/app:3.2.5 ", "oci://registry.example.com/app/:",
+		"oci://registry.example.com/app?version=" + SupportedChartVersion, "oci://registry.example.com/app#tag",
+		"oci://registry.example.com/app" + tag + " ", "oci://registry.example.com/app/:",
 	}
 	for _, input := range invalid {
 		if _, err := ParseSource(input); !errors.Is(err, ErrInvalidSource) {
@@ -62,7 +63,7 @@ func TestParseSource(t *testing.T) {
 	if err := decoded.UnmarshalText([]byte("oci://registry.example.com/charts/appchart")); err != nil {
 		t.Fatalf("UnmarshalText valid: %v", err)
 	}
-	if decoded.String() != "oci://registry.example.com/charts/appchart:3.2.5" {
+	if decoded.String() != "oci://registry.example.com/charts/appchart"+tag {
 		t.Fatalf("UnmarshalText = %q", decoded.String())
 	}
 }
@@ -121,7 +122,7 @@ func TestLoadFetchesAnonymousAndCachesBySource(t *testing.T) {
 		t.Fatalf("expected one cached archive, got %d, err %v", len(entries), err)
 	}
 
-	taggedSource, err := ParseSource(rawSource + ":3.2.5")
+	taggedSource, err := ParseSource(rawSource + ":" + SupportedChartVersion)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -238,6 +239,11 @@ func TestLoadRejectsUnexpectedArchive(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Fatalf("unexpected cache entries: %d", len(entries))
+	}
+
+	wrongVersion := minimalChartArchiveWith(t, SupportedChartName, "3.2.5")
+	if _, err := (&Loader{VerifyChecksum: func([]byte, string) error { return nil }}).validate(wrongVersion, source.Reference()); err == nil || !strings.Contains(err.Error(), "unsupported chart version") {
+		t.Fatalf("expected version metadata error, got %v", err)
 	}
 }
 
@@ -375,7 +381,7 @@ func newTestChartRegistry(t *testing.T) *testRegistry {
 			return
 		}
 		switch {
-		case strings.HasSuffix(r.URL.Path, "/manifests/3.2.5"):
+		case strings.HasSuffix(r.URL.Path, "/manifests/"+SupportedChartVersion):
 			registryServer.pulls.Add(1)
 			w.Header().Set("Content-Type", ocispec.MediaTypeImageManifest)
 			_, _ = w.Write([]byte(manifest))
@@ -396,11 +402,16 @@ func (r *testRegistry) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 
 func minimalChartArchive(t *testing.T) []byte {
 	t.Helper()
+	return minimalChartArchiveWith(t, SupportedChartName, SupportedChartVersion)
+}
+
+func minimalChartArchiveWith(t *testing.T, name, version string) []byte {
+	t.Helper()
 	var output bytes.Buffer
 	gzipWriter := gzip.NewWriter(&output)
 	tarWriter := tar.NewWriter(gzipWriter)
-	content := []byte("apiVersion: v2\nname: nxs-universal-chart\nversion: 3.2.5\n")
-	if err := tarWriter.WriteHeader(&tar.Header{Name: "nxs-universal-chart/Chart.yaml", Mode: 0o600, Size: int64(len(content))}); err != nil {
+	content := []byte(fmt.Sprintf("apiVersion: v2\nname: %s\nversion: %s\n", name, version))
+	if err := tarWriter.WriteHeader(&tar.Header{Name: name + "/Chart.yaml", Mode: 0o600, Size: int64(len(content))}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := tarWriter.Write(content); err != nil {

@@ -10,7 +10,7 @@ Use `--` for long flags. Run `helmorph --help` or `helmorph <command> --help` to
 
 ## Chart Source and Caching
 
-Both commands use `oci://registry.nixys.ru/nuc/nxs-universal-chart:3.2.5` by default. `SOURCE` selects an OCI repository with an optional `:3.2.5` tag; an omitted tag resolves to `3.2.5`. Local chart archives and the former `--chart` flag are not supported.
+Both commands use `oci://registry.nixys.ru/nuc/nxs-universal-chart:3.2.6` by default. `SOURCE` selects an OCI repository with an optional `:3.2.6` tag; an omitted tag resolves to `3.2.6`. Local chart archives and the former `--chart` flag are not supported.
 
 The first render anonymously fetches the chart, verifies its archive checksum and metadata, and saves it under `os.UserCacheDir()/helmorph/charts/`. Concurrent downloads for the same cache entry are deduplicated across goroutines and processes so only one registry fetch occurs on a cold cache. A verified cached archive is reused without registry access. Each resolved OCI source has a separate cache entry.
 

@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/riftonix/helmorph/internal/manifest"
+	"github.com/riftonix/helmorph/internal/ocichart"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/yaml"
 )
@@ -29,7 +30,7 @@ func TestConvertHelp(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("help exited with %d: %s", code, stderr)
 	}
-	for _, expected := range []string{"--chart-source", "--release-name", "--namespace", "--base-values", "--strict", "manifest.yaml", "stdout", "cached"} {
+	for _, expected := range []string{"--chart-source", ":" + ocichart.SupportedChartVersion, "--release-name", "--namespace", "--base-values", "--strict", "manifest.yaml", "stdout", "cached"} {
 		if !strings.Contains(help, expected) {
 			t.Errorf("help does not document %q:\n%s", expected, help)
 		}
@@ -46,7 +47,7 @@ func TestVerifyArguments(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("help exited with %d: %s", code, stderr)
 	}
-	for _, expected := range []string{"<values.yaml>", "--chart-source", "--release-name", "--namespace", "--base-values", "--reference"} {
+	for _, expected := range []string{"<values.yaml>", "--chart-source", ":" + ocichart.SupportedChartVersion, "--release-name", "--namespace", "--base-values", "--reference"} {
 		if !strings.Contains(help, expected) {
 			t.Errorf("verify help does not document %q:\n%s", expected, help)
 		}
@@ -560,7 +561,7 @@ func TestUnsupportedChartVersion(t *testing.T) {
 	for _, command := range []string{"convert", "verify"} {
 		t.Run(command, func(t *testing.T) {
 			t.Parallel()
-			args := []string{command, "--chart-source", "oci://registry.example.com/charts/nxs-universal-chart:3.1.0", "--release-name", "prototype"}
+			args := []string{command, "--chart-source", "oci://registry.example.com/charts/nxs-universal-chart:3.2.5", "--release-name", "prototype"}
 			if command == "convert" {
 				args = append(args, testDataPath(t, "baseline-deployment.yaml"))
 			} else {
@@ -570,7 +571,7 @@ func TestUnsupportedChartVersion(t *testing.T) {
 			if code == 0 || stdout != "" {
 				t.Fatalf("expected nonzero exit: exit %d, stdout %q, stderr %q", code, stdout, stderr)
 			}
-			if !strings.Contains(stderr, "unsupported chart version") || !strings.Contains(stderr, "3.1.0") {
+			if !strings.Contains(stderr, "unsupported chart version") || !strings.Contains(stderr, "3.2.5") {
 				t.Fatalf("unexpected diagnostic: %s", stderr)
 			}
 		})
@@ -583,7 +584,7 @@ func TestCommandsAcceptChartSourceSyntax(t *testing.T) {
 	for _, command := range []string{"convert", "verify"} {
 		for _, source := range []string{
 			"oci://registry.example.com/charts/nxs-universal-chart",
-			"oci://registry.example.com/charts/nxs-universal-chart:3.2.5",
+			"oci://registry.example.com/charts/nxs-universal-chart:" + ocichart.SupportedChartVersion,
 		} {
 			t.Run(command+" "+source, func(t *testing.T) {
 				t.Parallel()

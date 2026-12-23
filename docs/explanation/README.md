@@ -2,7 +2,7 @@
 
 ## Why Helmorph renders the chart
 
-Different values can produce the same Kubernetes manifests. Helmorph uses the embedded Helm v4 renderer (including `Chart.yaml` subchart dependency conditions such as `nuc-native-gateway.enabled` and `nuc-victoria-metrics.enabled`) as the source of truth: `convert` proposes native `nxs-universal-chart` `3.2.5` values via CUE rules, renders the full chart, and emits `values.yaml` only after verification confirms the rendered resource set matches the input. `verify` runs the exact same render and normalized comparison on values you supply.
+Different values can produce the same Kubernetes manifests. Helmorph uses the embedded Helm v4 renderer (including `Chart.yaml` subchart dependency conditions such as `nuc-native-gateway.enabled` and `nuc-victoria-metrics.enabled`) as the source of truth: `convert` proposes native `nxs-universal-chart` `3.2.6` values via CUE rules, renders the full chart, and emits `values.yaml` only after verification confirms the rendered resource set matches the input. `verify` runs the exact same render and normalized comparison on values you supply.
 
 ## Shared normalization policy
 
@@ -14,6 +14,6 @@ Both `convert` and `verify` normalize input and rendered resources before compar
 
 ## Render-verified `extraDeploy` fallback and base pruning
 
-Resources whose kind or fields cannot be represented natively in `nxs-universal-chart` `3.2.5` (such as CRDs, `hostNetwork`, digest images, or resources that fail per-resource render verification) automatically fall back to `extraDeploy` unless `--strict` is set. Fallback manifests escape `{{`/`}}` for Helm `tpl` rendering and strip release-scoped `metadata.namespace` while preserving cross-namespace metadata.
+Resources whose kind or fields cannot be represented natively in `nxs-universal-chart` `3.2.6` (such as CRDs, `hostNetwork`, digest images, or resources that fail per-resource render verification) automatically fall back to `extraDeploy` unless `--strict` is set. Fallback manifests escape `{{`/`}}` for Helm `tpl` rendering and strip release-scoped `metadata.namespace` while preserving cross-namespace metadata.
 
 With `--base-values`, Helmorph probes rendered additive settings from `generic` and `*General` so inherited entries are not duplicated, disables extraneous rendered base resources without nullifying inactive conditional `extraDeploy` entries, and transactionally prunes redundant overlay keys only when re-rendering confirms full-set equivalence.

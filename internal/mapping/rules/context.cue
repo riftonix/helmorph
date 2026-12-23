@@ -21,7 +21,7 @@ import (
 	annotations?: {[string]: string} | null
 }
 
-// #NXSManagedLabels are unconditionally rendered by nxs-universal-chart 3.2.5
+// #NXSManagedLabels are unconditionally rendered by nxs-universal-chart
 // helpers.app.labels and helpers.app.podSelectorLabels.
 #NXSManagedLabels: [
 	"app.kubernetes.io/name",
@@ -37,7 +37,7 @@ import (
 	"app.kubernetes.io/instance",
 ]
 
-// #EffectivePrefix computes the prefix prepended by nxs-universal-chart 3.2.5
+// #EffectivePrefix computes the prefix prepended by nxs-universal-chart
 // helpers.app.name and helpers.app.fullname for named resources.
 #EffectivePrefix: {
 	ctx: #Context
@@ -89,7 +89,7 @@ import (
 }
 
 // #ResourceKey derives the NXS map key from metadata.name by reversing
-// helpers.app.fullname in nxs-universal-chart 3.2.5.
+// helpers.app.fullname in nxs-universal-chart.
 #ResourceKey: {
 	ctx:  #Context
 	name: string & !=""

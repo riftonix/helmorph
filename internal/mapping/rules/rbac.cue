@@ -1,7 +1,7 @@
 package nxs
 
 // #MapServiceAccount maps v1 ServiceAccount to NXS serviceAccount.<key>.
-// NXS 3.2.5 serviceaccount.yml does not render automountServiceAccountToken or
+// nxs-universal-chart serviceaccount.yml does not render automountServiceAccountToken or
 // secrets; those fields fail closed validation and route to extraDeploy.
 #MapServiceAccount: {
 	ctx: #Context

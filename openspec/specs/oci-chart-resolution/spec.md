@@ -7,37 +7,41 @@ Resolve the exact chart supported by Helmorph and make it available for repeatab
 ## Requirements
 
 ### Requirement: Select an OCI chart source
-The system SHALL use `oci://registry.nixys.ru/nuc/nxs-universal-chart:3.2.5` for `convert` and `verify` when `--chart-source` is omitted. Both commands SHALL accept `--chart-source` with an OCI chart repository and an optional `:3.2.5` tag. An omitted tag SHALL resolve to `3.2.5`. The system SHALL reject invalid or unsupported source arguments with a nonzero exit code, a diagnostic on `stderr`, and no chart retrieval.
+Each Helmorph release SHALL support exactly one `nxs-universal-chart` version. This release SHALL support `3.2.6` only. `convert` and `verify` SHALL select `oci://registry.nixys.ru/nuc/nxs-universal-chart` when `--chart-source` is omitted. Both commands SHALL accept an OCI repository with an optional tag, default an omitted tag to the supported version, and display that tag in `--chart-source` help. The system SHALL reject malformed references and other explicit tags before retrieval.
 
 #### Scenario: Omit the source flag
-- **WHEN** a caller runs either command without `--chart-source`
-- **THEN** the command selects the official NXS OCI source at version `3.2.5`
+- **WHEN** the caller runs either command without `--chart-source`
+- **THEN** the command selects the official NXS OCI source at `3.2.6`
 
 #### Scenario: Select a mirror with or without the supported tag
-- **WHEN** a caller passes `oci://registry.example.com/charts/nxs-universal-chart:3.2.5` or the same source without the tag
-- **THEN** the command selects that mirror at the exact same version `3.2.5`
+- **WHEN** the caller passes `oci://registry.example.com/charts/nxs-universal-chart` with or without `:3.2.6`
+- **THEN** the command selects that mirror at `3.2.6`
+
+#### Scenario: Display the supported tag in help
+- **WHEN** the caller runs `helmorph convert --help` or `helmorph verify --help`
+- **THEN** `--chart-source` help shows the same tag selected when no tag is supplied
 
 #### Scenario: Reject an unsupported tag or malformed source
-- **WHEN** a caller explicitly supplies an empty source, a local path, a reference without `oci://`, an OCI digest reference, a source with embedded credentials, or an OCI source with a tag other than `3.2.5`
-- **THEN** the command exits with a nonzero code and a diagnostic on `stderr`, leaves `stdout` empty, and does not request the chart
+- **WHEN** the caller supplies an empty `--chart-source`, a local path, a reference without `oci://`, an OCI digest reference, a source with embedded credentials, or a source with another tag such as `:3.2.5`
+- **THEN** the command exits nonzero, reports a diagnostic on `stderr`, leaves `stdout` empty, and does not request the chart
 
 ### Requirement: Fetch the pinned archive anonymously
-The system SHALL fetch a missing chart archive from the selected OCI source over HTTPS without using registry credentials. The system SHALL accept only the pinned official `nxs-universal-chart` `3.2.5` archive with bundled dependencies and SHALL check its expected SHA-256, chart name, and version before caching or rendering it.
+The system SHALL fetch a missing chart archive from the selected OCI source over HTTPS without using registry credentials. It SHALL accept only the pinned official `nxs-universal-chart` archive for the supported version, with bundled dependencies, and SHALL check its expected SHA-256, chart name, and version before caching or rendering it.
 
 #### Scenario: Fetch the exact chart on first use
-- **GIVEN** there is no valid cached archive for the selected source and that source serves the pinned chart anonymously
+- **GIVEN** there is no valid cached archive for the selected source and it serves the pinned chart anonymously
 - **WHEN** either command needs the chart for rendering
-- **THEN** it fetches and verifies the archive, saves it locally, and renders using its bundled dependencies without fetching subcharts separately
+- **THEN** it fetches and verifies the archive, saves it locally, and renders with the bundled dependencies without fetching subcharts separately
 
 #### Scenario: A registry requires credentials
 - **GIVEN** the selected source cannot be accessed anonymously and there is no valid cached archive for it
 - **WHEN** the command attempts to fetch the chart
-- **THEN** it exits with a nonzero code, reports a chart retrieval error on `stderr`, leaves `stdout` empty, and makes no attempt to use locally configured registry credentials or fall back to another source
+- **THEN** it exits nonzero, reports a chart retrieval error on `stderr`, leaves `stdout` empty, and makes no attempt to use local registry credentials or fall back to another source
 
 #### Scenario: A mirror serves a different archive under the supported tag
-- **GIVEN** the selected source serves a chart at `3.2.5` whose archive does not match the pinned SHA-256
+- **GIVEN** the selected source serves an archive under the supported tag whose SHA-256 differs from the pin
 - **WHEN** the command fetches it
-- **THEN** it exits with a nonzero code, reports an integrity error on `stderr`, leaves `stdout` empty, and does not cache or render the downloaded archive
+- **THEN** it exits nonzero, reports an integrity error on `stderr`, leaves `stdout` empty, and does not cache or render the archive
 
 ### Requirement: Reuse the verified local chart archive
 The system SHALL share a persistent per-user cache across `convert` and `verify`, reusing verified archives without contacting the registry. On a cache miss or corrupt archive, it SHALL deduplicate concurrent downloads per cache path across goroutines and processes so only one registry fetch occurs, while preventing partial archives from being exposed as valid entries.
