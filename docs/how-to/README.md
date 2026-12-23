@@ -35,7 +35,7 @@ helmorph convert - < release.txt > values.yaml
 helmorph convert --base-values nxs.yaml release.yaml > values.yaml
 ```
 
-To use a byte-identical OCI mirror of `nxs-universal-chart:3.2.5`, add `--chart-source oci://registry.example.com/charts/nxs-universal-chart:3.2.5`.
+To use a byte-identical OCI mirror of `nxs-universal-chart:3.2.6`, add `--chart-source oci://registry.example.com/charts/nxs-universal-chart:3.2.6`.
 
 ## Disable `extraDeploy` fallback (`--strict`)
 

@@ -725,7 +725,7 @@ spec:
 
 	renderedYAML, err := renderMap(loaded, mapped.Overlay, "prototype", "prod")
 	if err != nil {
-		t.Fatalf("renderMap against NXS 3.2.5 failed: %v\noverlay: %#v", err, mapped.Overlay)
+		t.Fatalf("renderMap against pinned NXS chart failed: %v\noverlay: %#v", err, mapped.Overlay)
 	}
 	rendered, err := manifest.Decode(renderedYAML)
 	if err != nil {
@@ -734,7 +734,7 @@ spec:
 
 	report := manifest.VerifySet(resources, rendered, "prod")
 	if !report.OK() {
-		t.Fatalf("round-trip NXS 3.2.5 render mismatch: %v", report.Err())
+		t.Fatalf("round-trip NXS render mismatch: %v", report.Err())
 	}
 }
 
@@ -1391,7 +1391,7 @@ func TestConvertRenderVerifiedFallbackForStatefulSetWithoutHeadlessService(t *te
 	ctx := context.Background()
 	loader := ocichart.DefaultLoader()
 
-	// NXS 3.2.5 automatically renders a headless Service for an enabled StatefulSet
+	// The pinned NXS chart automatically renders a headless Service for an enabled StatefulSet
 	// when no matching Service exists. The convergence loop must detect the unexpected
 	// Service and fall back the StatefulSet to extraDeploy.
 	stsOnly := []byte(`apiVersion: apps/v1
@@ -1500,7 +1500,7 @@ spec:
 		},
 		{
 			name:     "unsupported container field forces fallback",
-			manifest: deployment + "          terminationMessagePolicy: FallbackToLogsOnError\n",
+			manifest: deployment + "          workingDir: /app\n",
 			paths:    [][]string{{"extraDeploy", "deployment-prototype-web"}},
 		},
 		{
@@ -2105,6 +2105,257 @@ func TestInternalHelmorphHasNoCUEImports(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestConvertChart326FieldsAndInheritedScalars(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	loader := ocichart.DefaultLoader()
+
+	t.Run("strict round-trip of newly supported StatefulSet and container fields", func(t *testing.T) {
+		t.Parallel()
+
+		input := []byte(`apiVersion: v1
+kind: Service
+metadata:
+  name: prototype-db
+  namespace: default
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: prototype
+    app.kubernetes.io/instance: prototype
+  ports:
+    - name: db
+      port: 5432
+      targetPort: 5432
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: prototype-db
+  namespace: default
+spec:
+  replicas: 1
+  serviceName: prototype-db
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: prototype
+      app.kubernetes.io/instance: prototype
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: prototype
+        app.kubernetes.io/instance: prototype
+    spec:
+      enableServiceLinks: false
+      restartPolicy: Always
+      initContainers:
+        - name: sidecar
+          image: busybox:1.36
+          restartPolicy: Always
+          terminationMessagePath: /dev/init-log
+          terminationMessagePolicy: FallbackToLogsOnError
+      containers:
+        - name: app
+          image: nginx:1.27.5
+          terminationMessagePath: /dev/app-log
+          terminationMessagePolicy: FallbackToLogsOnError
+`)
+		values, err := Convert(ctx, loader, ConvertOptions{
+			Manifest:    input,
+			ReleaseName: testReleaseName,
+			Strict:      true,
+		})
+		if err != nil {
+			t.Fatalf("strict convert failed: %v", err)
+		}
+		obj := decodeValues(t, values).Object
+		if _, found, _ := unstructured.NestedMap(obj, "extraDeploy"); found {
+			t.Fatalf("expected native conversion without extraDeploy, got:\n%s", values)
+		}
+		if err := VerifyValues(ctx, loader, VerifyOptions{
+			Values:      values,
+			Reference:   input,
+			ReleaseName: testReleaseName,
+		}); err != nil {
+			t.Fatalf("verify failed: %v", err)
+		}
+	})
+
+	t.Run("inherited family replicas fallback and HPA omission", func(t *testing.T) {
+		t.Parallel()
+
+		base := []byte("deploymentsGeneral:\n  replicas: 2\n")
+		webNoReplicas := `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prototype-web
+  namespace: default
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: prototype
+      app.kubernetes.io/instance: prototype
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: prototype
+        app.kubernetes.io/instance: prototype
+    spec:
+      containers:
+        - name: app
+          image: nginx:1.27.5
+`
+		workerWithReplicas := `---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prototype-worker
+  namespace: default
+spec:
+  replicas: 5
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: prototype
+      app.kubernetes.io/instance: prototype
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: prototype
+        app.kubernetes.io/instance: prototype
+    spec:
+      containers:
+        - name: app
+          image: nginx:1.27.5
+`
+		combined := []byte(webNoReplicas + workerWithReplicas)
+		var diag bytes.Buffer
+		values, err := Convert(ctx, loader, ConvertOptions{
+			Manifest:    combined,
+			ReleaseName: testReleaseName,
+			BaseValues:  [][]byte{base},
+			Diagnostics: &diag,
+		})
+		if err != nil {
+			t.Fatalf("convert failed: %v", err)
+		}
+		obj := decodeValues(t, values).Object
+		if _, found, _ := unstructured.NestedMap(obj, "deployments", "worker"); !found {
+			t.Fatalf("expected worker to stay native, got:\n%s", values)
+		}
+		if _, found, _ := unstructured.NestedMap(obj, "extraDeploy", "deployment-prototype-web"); !found {
+			t.Fatalf("expected web to fall back to extraDeploy, got:\n%s", values)
+		}
+		if !strings.Contains(diag.String(), "spec.replicas") {
+			t.Fatalf("expected spec.replicas diagnostic, got %q", diag.String())
+		}
+		if _, err := Convert(ctx, loader, ConvertOptions{
+			Manifest:    combined,
+			ReleaseName: testReleaseName,
+			BaseValues:  [][]byte{base},
+			Strict:      true,
+		}); err == nil || !strings.Contains(err.Error(), "spec.replicas") {
+			t.Fatalf("expected strict error mentioning spec.replicas, got %v", err)
+		}
+
+		withHPA := []byte(webNoReplicas + `---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: prototype-web
+  namespace: default
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: prototype-web
+  minReplicas: 1
+  maxReplicas: 4
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 80
+`)
+		hpaValues, err := Convert(ctx, loader, ConvertOptions{
+			Manifest:    withHPA,
+			ReleaseName: testReleaseName,
+			BaseValues:  [][]byte{base},
+			Strict:      true,
+		})
+		if err != nil {
+			t.Fatalf("strict convert with HPA failed: %v", err)
+		}
+		if _, found, _ := unstructured.NestedMap(decodeValues(t, hpaValues).Object, "extraDeploy"); found {
+			t.Fatalf("expected native conversion with HPA, got:\n%s", hpaValues)
+		}
+	})
+
+	t.Run("inherited generic enableServiceLinks fallback and explicit override", func(t *testing.T) {
+		t.Parallel()
+
+		base := []byte("generic:\n  enableServiceLinks: false\n")
+		omitted := []byte(`apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prototype-web
+  namespace: default
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: prototype
+      app.kubernetes.io/instance: prototype
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: prototype
+        app.kubernetes.io/instance: prototype
+    spec:
+      containers:
+        - name: app
+          image: nginx:1.27.5
+`)
+		var diag bytes.Buffer
+		values, err := Convert(ctx, loader, ConvertOptions{
+			Manifest:    omitted,
+			ReleaseName: testReleaseName,
+			BaseValues:  [][]byte{base},
+			Diagnostics: &diag,
+		})
+		if err != nil {
+			t.Fatalf("convert failed: %v", err)
+		}
+		if _, found, _ := unstructured.NestedMap(decodeValues(t, values).Object, "extraDeploy", "deployment-prototype-web"); !found {
+			t.Fatalf("expected extraDeploy fallback, got:\n%s", values)
+		}
+		if !strings.Contains(diag.String(), "enableServiceLinks") {
+			t.Fatalf("expected enableServiceLinks diagnostic, got %q", diag.String())
+		}
+		if _, err := Convert(ctx, loader, ConvertOptions{
+			Manifest:    omitted,
+			ReleaseName: testReleaseName,
+			BaseValues:  [][]byte{base},
+			Strict:      true,
+		}); err == nil || !strings.Contains(err.Error(), "enableServiceLinks") {
+			t.Fatalf("expected strict error mentioning enableServiceLinks, got %v", err)
+		}
+
+		explicit := bytes.Replace(omitted, []byte("      containers:"), []byte("      enableServiceLinks: true\n      containers:"), 1)
+		if _, err := Convert(ctx, loader, ConvertOptions{
+			Manifest:    explicit,
+			ReleaseName: testReleaseName,
+			BaseValues:  [][]byte{base},
+			Strict:      true,
+		}); err != nil {
+			t.Fatalf("strict convert with explicit enableServiceLinks failed: %v", err)
+		}
+	})
 }
 
 func decodeValues(t *testing.T, data []byte) *unstructured.Unstructured {

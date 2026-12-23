@@ -90,7 +90,7 @@ func newRootCmd(loader *ocichart.Loader, isTTY func(io.Reader) bool) *cobra.Comm
 }
 
 func addChartFlags(cmd *cobra.Command, opts *chartFlags) {
-	cmd.Flags().Var(&chartSourceValue{target: &opts.chartSource}, "chart-source", "OCI chart source, optionally tagged :3.2.5 (default: official NXS registry).")
+	cmd.Flags().Var(&chartSourceValue{target: &opts.chartSource}, "chart-source", fmt.Sprintf("OCI chart source, optionally tagged :%s (default: official NXS registry).", ocichart.SupportedChartVersion))
 	cmd.Flags().StringVar(&opts.releaseName, "release-name", "", "Helm release name used for rendering and verification (optional; inferred from input when unambiguous).")
 	cmd.Flags().StringVar(&opts.namespace, "namespace", "", "Helm release namespace used only for internal rendering (optional; never emitted into native values).")
 	cmd.Flags().StringArrayVar(&opts.baseValues, "base-values", nil, "Path to a base Helm values YAML file (repeatable; merged left-to-right before overlay).")

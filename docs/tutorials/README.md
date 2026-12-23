@@ -17,7 +17,7 @@ Run these commands from the repository root. You need Go to build Helmorph. The 
    ./helmorph verify values.yaml --reference testdata/baseline-deployment.yaml
    ```
 
-The first conversion anonymously fetches the pinned NXS `3.2.5` chart and caches its verified archive. Later commands reuse that archive without contacting the registry. Helmorph infers `--release-name=prototype` from the manifest labels, writes native `deployments.web` values to `values.yaml`, and `verify` exits with code `0` and empty `stdout` when the rendered output matches.
+The first conversion anonymously fetches the pinned NXS `3.2.6` chart and caches its verified archive. Later commands reuse that archive without contacting the registry. Helmorph infers `--release-name=prototype` from the manifest labels, writes native `deployments.web` values to `values.yaml`, and `verify` exits with code `0` and empty `stdout` when the rendered output matches.
 
 ## Convert a full Helm release via pipe
 

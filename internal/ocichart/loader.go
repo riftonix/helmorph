@@ -26,13 +26,6 @@ import (
 	"oras.land/oras-go/v2/registry/remote/retry"
 )
 
-const (
-	DefaultChartSource    = "oci://registry.nixys.ru/nuc/nxs-universal-chart"
-	SupportedChartName    = "nxs-universal-chart"
-	SupportedChartVersion = "3.2.5"
-	SupportedChartSHA256  = "c0ea105705902ee1e059cbc0dcb6144096928bf436412d401b8c23a883f8e3d5"
-)
-
 var (
 	// ErrInvalidSource indicates a malformed or unsupported OCI chart source.
 	ErrInvalidSource = errors.New("invalid chart source")

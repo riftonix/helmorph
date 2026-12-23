@@ -107,7 +107,7 @@ func TestVerifySetMultiResourceAndNormalization(t *testing.T) {
 			"labels": map[string]any{
 				"app.kubernetes.io/name":       "prototype",
 				"app.kubernetes.io/instance":   "prototype",
-				"helm.sh/chart":                "nxs-universal-chart-3.2.5",
+				"helm.sh/chart":                "nxs-universal-chart-3.2.6",
 				"app.kubernetes.io/managed-by": "Helm",
 				"app.kubernetes.io/version":    "v1",
 			},
@@ -150,7 +150,7 @@ func TestVerifySetMultiResourceAndNormalization(t *testing.T) {
 			"name":      "prototype-web",
 			"namespace": "prod",
 			"labels": map[string]any{
-				"helm.sh/chart": "nxs-universal-chart-3.2.5",
+				"helm.sh/chart": "nxs-universal-chart-3.2.6",
 			},
 		},
 		"spec": map[string]any{

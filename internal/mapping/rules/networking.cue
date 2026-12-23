@@ -1,6 +1,6 @@
 package nxs
 
-// #ServicePortInput strictly enumerates Service port fields supported by NXS 3.2.5 svc.yml.
+// #ServicePortInput strictly enumerates Service port fields supported by NXS svc.yml.
 #ServicePortInput: close({
 	name?:       string
 	protocol?:   string
@@ -123,7 +123,7 @@ package nxs
 }
 
 // #IngressPathInput strictly enumerates networking.k8s.io/v1 Ingress path entries
-// supported by NXS 3.2.5 ingress.yml.
+// supported by NXS ingress.yml.
 #IngressPathInput: close({
 	path?:     string
 	pathType?: string

@@ -1112,18 +1112,73 @@ func TestMapResourcesVMServiceScrapeAndOutOfScopeFields(t *testing.T) {
 		}
 	})
 
-	t.Run("keeps container terminationMessagePolicy out of scope", func(t *testing.T) {
+	t.Run("maps newly supported workload and container fields natively", func(t *testing.T) {
 		t.Parallel()
 
-		for _, policy := range []string{"File", "FallbackToLogsOnError"} {
-			dep := makeDeployment("prototype-web", 1, "app", "nginx:1.27.5")
-			containers, _, _ := unstructured.NestedSlice(dep.Object, "spec", "template", "spec", "containers")
-			containers[0].(map[string]any)["terminationMessagePolicy"] = policy
-			_ = unstructured.SetNestedSlice(dep.Object, containers, "spec", "template", "spec", "containers")
+		sts := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "apps/v1",
+			"kind":       "StatefulSet",
+			"metadata":   map[string]any{"name": "prototype-db"},
+			"spec": map[string]any{
+				"replicas":            int64(1),
+				"serviceName":         "prototype-db",
+				"podManagementPolicy": "Parallel",
+				"selector":            map[string]any{"matchLabels": map[string]any{"app.kubernetes.io/name": "prototype", "app.kubernetes.io/instance": "prototype"}},
+				"template": map[string]any{
+					"spec": map[string]any{
+						"enableServiceLinks": false,
+						"restartPolicy":      "Always",
+						"initContainers": []any{
+							map[string]any{
+								"name":                     "sidecar",
+								"image":                    "busybox:1.36",
+								"restartPolicy":            "Always",
+								"terminationMessagePath":   "/dev/init-log",
+								"terminationMessagePolicy": "FallbackToLogsOnError",
+							},
+						},
+						"containers": []any{
+							map[string]any{
+								"name":                     "app",
+								"image":                    "nginx:1.27.5",
+								"restartPolicy":            "OnFailure",
+								"terminationMessagePath":   "/dev/app-log",
+								"terminationMessagePolicy": "File",
+							},
+						},
+					},
+				},
+			},
+		}}
 
-			if _, err := MapResources([]*unstructured.Unstructured{dep}, MapOptions{ReleaseName: "prototype", Strict: true}); err == nil {
-				t.Fatalf("expected strict error for terminationMessagePolicy=%q", policy)
-			}
+		res, err := MapResources([]*unstructured.Unstructured{sts}, MapOptions{ReleaseName: "prototype", Strict: true})
+		if err != nil {
+			t.Fatalf("MapResources failed: %v", err)
+		}
+		entry := res.Overlay["statefulSets"].(map[string]any)["db"].(map[string]any)
+		if entry["podManagementPolicy"] != "Parallel" || entry["enableServiceLinks"] != false || entry["restartPolicy"] != "Always" {
+			t.Fatalf("unexpected StatefulSet fields: %#v", entry)
+		}
+		initC := entry["initContainers"].(map[string]any)["sidecar"].(map[string]any)
+		if initC["restartPolicy"] != "Always" || initC["terminationMessagePath"] != "/dev/init-log" || initC["terminationMessagePolicy"] != "FallbackToLogsOnError" {
+			t.Fatalf("unexpected initContainer fields: %#v", initC)
+		}
+		mainC := entry["containers"].(map[string]any)["app"].(map[string]any)
+		if mainC["restartPolicy"] != "OnFailure" || mainC["terminationMessagePath"] != "/dev/app-log" || mainC["terminationMessagePolicy"] != "File" {
+			t.Fatalf("unexpected main container fields: %#v", mainC)
+		}
+	})
+
+	t.Run("keeps unsupported container fields out of scope", func(t *testing.T) {
+		t.Parallel()
+
+		dep := makeDeployment("prototype-web", 1, "app", "nginx:1.27.5")
+		containers, _, _ := unstructured.NestedSlice(dep.Object, "spec", "template", "spec", "containers")
+		containers[0].(map[string]any)["workingDir"] = "/app"
+		_ = unstructured.SetNestedSlice(dep.Object, containers, "spec", "template", "spec", "containers")
+
+		if _, err := MapResources([]*unstructured.Unstructured{dep}, MapOptions{ReleaseName: "prototype", Strict: true}); err == nil {
+			t.Fatal("expected strict error for unsupported container workingDir")
 		}
 	})
 }

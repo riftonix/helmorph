@@ -6,14 +6,17 @@ import (
 )
 
 // #ContainerInput strictly enumerates container fields supported by
-// nxs-universal-chart 3.2.5 helpers.pod. Any additional unsupported field
+// nxs-universal-chart helpers.pod. Any additional unsupported field
 // causes CUE validation to fail so the workload routes to extraDeploy.
 #ContainerInput: close({
-	name:             string & !=""
-	image:            string & =~"^([^@]+/)?[^/:@]+:[^/:@]+(@[A-Za-z0-9]+([+._-][A-Za-z0-9]+)*:[0-9a-fA-F]{32,})?$"
-	imagePullPolicy?: string
-	stdin?:           bool
-	tty?:             bool
+	name:                      string & !=""
+	image:                     string & =~"^([^@]+/)?[^/:@]+:[^/:@]+(@[A-Za-z0-9]+([+._-][A-Za-z0-9]+)*:[0-9a-fA-F]{32,})?$"
+	imagePullPolicy?:          string
+	restartPolicy?:            string
+	terminationMessagePath?:   string
+	terminationMessagePolicy?: string
+	stdin?:                    bool
+	tty?:                      bool
 	securityContext?: {...}
 	command?: [...string]
 	args?: [...string]
@@ -44,6 +47,21 @@ import (
 			if k == "imagePullPolicy" {
 				if v != "IfNotPresent" {
 					imagePullPolicy: v
+				}
+			}
+			if k == "restartPolicy" {
+				if v != "" {
+					restartPolicy: v
+				}
+			}
+			if k == "terminationMessagePath" {
+				if v != "" {
+					terminationMessagePath: v
+				}
+			}
+			if k == "terminationMessagePolicy" {
+				if v != "" {
+					terminationMessagePolicy: v
 				}
 			}
 			if k == "stdin" {
@@ -149,10 +167,11 @@ import (
 }
 
 // #PodSpecInput strictly enumerates PodSpec fields supported by
-// nxs-universal-chart 3.2.5 helpers.pod.
+// nxs-universal-chart helpers.pod.
 #PodSpecInput: close({
 	serviceAccountName?:           string
 	automountServiceAccountToken?: bool
+	enableServiceLinks?:           bool
 	hostAliases?: [...{...}]
 	affinity?: {...}
 	topologySpreadConstraints?: [...{...}]
@@ -183,6 +202,9 @@ import (
 			}
 			if k == "automountServiceAccountToken" {
 				automountServiceAccountToken: v
+			}
+			if k == "enableServiceLinks" {
+				enableServiceLinks: v
 			}
 			if k == "hostAliases" {
 				if len(v) > 0 {

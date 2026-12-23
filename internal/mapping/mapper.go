@@ -30,7 +30,7 @@ var (
 	compiledRules = sync.OnceValue(loadRulesPackage)
 )
 
-// MapOptions configures multi-resource NXS 3.2.5 CUE mapping.
+// MapOptions configures multi-resource NXS CUE mapping.
 type MapOptions struct {
 	ReleaseName               string
 	RenderNamespace           string
@@ -132,7 +132,7 @@ func MapDeployment(input *unstructured.Unstructured, releaseName string, base ma
 	return res.Overlay, nil
 }
 
-// MapResources maps a set of Kubernetes resources into an NXS 3.2.5 overlay
+// MapResources maps a set of Kubernetes resources into an NXS overlay
 // values map using embedded CUE rules, automatic releasePrefix: "-" fallback,
 // additive base subtraction, base resource disablement, and extraDeploy fallback.
 func MapResources(resources []*unstructured.Unstructured, opts MapOptions) (*MapResult, error) {
