@@ -28,10 +28,10 @@ func TestParseSource(t *testing.T) {
 
 	tag := ":" + SupportedChartVersion
 	valid := map[string]string{
-		"":                                 DefaultChartSource + tag,
-		DefaultChartSource:                 DefaultChartSource + tag,
-		DefaultChartSource + tag:           DefaultChartSource + tag,
-		"oci://registry.example.com:5000/charts/appchart": "oci://registry.example.com:5000/charts/appchart" + tag,
+		"":                       DefaultChartSource + tag,
+		DefaultChartSource:       DefaultChartSource + tag,
+		DefaultChartSource + tag: DefaultChartSource + tag,
+		"oci://registry.example.com:5000/charts/appchart":  "oci://registry.example.com:5000/charts/appchart" + tag,
 		"oci://registry.example.com/charts/appchart" + tag: "oci://registry.example.com/charts/appchart" + tag,
 	}
 	for input, expected := range valid {
