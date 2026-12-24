@@ -7,11 +7,22 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
+// Fallback records a target resource kept in extraDeploy along with the reason
+// it could not be represented natively.
+type Fallback struct {
+	Key      manifest.ResourceKey
+	Identity string
+	Section  string
+	EntryKey string
+	Reason   string
+}
+
 // State carries the verified overlay values and per-resource optimization
 // tracking across optimization passes.
 type State struct {
 	Overlay             map[string]any
 	ExtraDeploy         map[manifest.ResourceKey]string
+	Fallbacks           []Fallback
 	AdoptedKeys         map[string]map[string]bool
 	AdoptedSubchartKeys map[string]map[string]map[string]bool
 	AdoptedTopSections  map[string]bool
@@ -27,6 +38,7 @@ type Context struct {
 	Render          func(map[string]any) ([]byte, error)
 	RenderResources func(map[string]any) ([]*unstructured.Unstructured, error)
 	Verify          func(map[string]any) bool
+	VerifyReport    func(map[string]any) (*manifest.VerifyReport, error)
 }
 
 // Pass is a named semantics-preserving transformation over a verified overlay.
