@@ -2633,4 +2633,59 @@ spec:
 			t.Fatalf("VerifyValues failed: %v", err)
 		}
 	})
+
+	t.Run("recovers via full lift when unprefixed remaining resource conflicts with adopted prefixed base Deployment", func(t *testing.T) {
+		t.Parallel()
+
+		base := []byte(`deployments:
+  web:
+    replicas: 3
+    containers:
+      app:
+        image: nginx
+        imageTag: "1.27.5"
+`)
+		// Deployment/prototype-web matches prefixed base, while Service/custom-svc
+		// lacks the release prefix and triggers releasePrefix: "-".
+		input := append(append([]byte{}, baseline...), []byte(`---
+apiVersion: v1
+kind: Service
+metadata:
+  name: custom-svc
+  namespace: default
+spec:
+  selector:
+    app.kubernetes.io/name: prototype
+    app.kubernetes.io/instance: prototype
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+`)...)
+
+		out, err := Convert(ctx, loader, ConvertOptions{
+			Manifest:    input,
+			ReleaseName: testReleaseName,
+			BaseValues:  [][]byte{base},
+			Strict:      true,
+		})
+		if err != nil {
+			t.Fatalf("strict Convert failed: %v", err)
+		}
+		values := decodeValues(t, out).Object
+		if values["releasePrefix"] != "-" {
+			t.Fatalf("expected releasePrefix '-', got:\n%s", out)
+		}
+		if _, found, _ := unstructured.NestedMap(values, "services", "custom-svc"); !found {
+			t.Fatalf("expected native services.custom-svc:\n%s", out)
+		}
+		if err := VerifyValues(ctx, loader, VerifyOptions{
+			BaseValues:  [][]byte{base},
+			Values:      out,
+			Reference:   input,
+			ReleaseName: testReleaseName,
+		}); err != nil {
+			t.Fatalf("VerifyValues failed: %v", err)
+		}
+	})
 }
