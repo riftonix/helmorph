@@ -1190,7 +1190,7 @@ func TestBuildExtraDeployBaseline(t *testing.T) {
 	dep.SetNamespace("prod")
 	dep.SetUID("live-uid")
 	dep.SetAnnotations(map[string]string{
-		"expr":                            "{{ $labels.app }}",
+		"expr":                              "{{ $labels.app }}",
 		"deployment.kubernetes.io/revision": "7",
 	})
 	crossNS := &unstructured.Unstructured{Object: map[string]any{
