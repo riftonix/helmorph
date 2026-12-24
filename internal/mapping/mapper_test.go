@@ -1285,3 +1285,86 @@ func TestBuildExtraDeployBaseline(t *testing.T) {
 		t.Fatalf("expected nuc-native-gateway.enabled=false, got %#v", res.Overlay["nuc-native-gateway"])
 	}
 }
+
+func TestMapResourcesPreservedBaseKeysAndExternalWorkloadChecksum(t *testing.T) {
+	t.Parallel()
+
+	cm := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata":   map[string]any{"name": "prototype-cfg"},
+		"data":       map[string]any{"K": "V"},
+	}}
+	base := map[string]any{
+		"deployments": map[string]any{
+			"web": map[string]any{"replicas": 2},
+			"old": map[string]any{"replicas": 1},
+		},
+		"envs": map[string]any{"A": "1"},
+		"imagePullSecrets": map[string]any{
+			"reg":  map[string]any{"auth": "x"},
+			"drop": map[string]any{"auth": "y"},
+		},
+		"nuc-native-gateway": map[string]any{
+			"enabled": true,
+			"httpRoutes": map[string]any{
+				"keep": map[string]any{},
+				"drop": map[string]any{},
+			},
+		},
+	}
+
+	res, err := MapResources([]*unstructured.Unstructured{cm}, MapOptions{
+		ReleaseName: "prototype",
+		Base:        base,
+		PreservedBaseKeys: map[string]map[string]bool{
+			"deployments":      {"web": true},
+			"imagePullSecrets": {"reg": true},
+		},
+		PreservedSubchartKeys: map[string]map[string]map[string]bool{
+			"nuc-native-gateway": {
+				"httpRoutes": {"keep": true},
+			},
+		},
+		PreservedTopSections: map[string]bool{
+			"envs": true,
+		},
+		HasExternalWorkloadWithoutChecksum: true,
+		Strict:                             true,
+	})
+	if err != nil {
+		t.Fatalf("MapResources failed: %v", err)
+	}
+
+	if _, exists, _ := unstructured.NestedFieldNoCopy(res.Overlay, "deployments", "web"); exists {
+		t.Fatalf("preserved deployments.web must not be disabled: %#v", res.Overlay["deployments"])
+	}
+	if disabled, found, _ := unstructured.NestedBool(res.Overlay, "deployments", "old", "disabled"); !found || !disabled {
+		t.Fatalf("expected unpreserved deployments.old disabled: %#v", res.Overlay["deployments"])
+	}
+	if _, exists := res.Overlay["envs"]; exists {
+		t.Fatalf("preserved envs must not be nullified: %#v", res.Overlay["envs"])
+	}
+	ips := res.Overlay["imagePullSecrets"].(map[string]any)
+	if _, exists := ips["reg"]; exists {
+		t.Fatalf("preserved imagePullSecrets.reg must not be nullified: %#v", ips)
+	}
+	if val, exists := ips["drop"]; !exists || val != nil {
+		t.Fatalf("expected unpreserved imagePullSecrets.drop nullified: %#v", ips)
+	}
+	gw := res.Overlay["nuc-native-gateway"].(map[string]any)
+	if _, hasEnabled := gw["enabled"]; hasEnabled {
+		t.Fatalf("subchart with preserved route must stay enabled: %#v", gw)
+	}
+	routes := gw["httpRoutes"].(map[string]any)
+	if _, hasKeep := routes["keep"]; hasKeep {
+		t.Fatalf("preserved route must not be nullified: %#v", routes)
+	}
+	if val, hasDrop := routes["drop"]; !hasDrop || val != nil {
+		t.Fatalf("expected unpreserved route nullified: %#v", routes)
+	}
+	autoChecksum, found, _ := unstructured.NestedBool(res.Overlay, "generic", "autoRolloutChecksums")
+	if !found || autoChecksum {
+		t.Fatalf("expected generic.autoRolloutChecksums=false for external adopted workload, got found=%v val=%v", found, autoChecksum)
+	}
+}

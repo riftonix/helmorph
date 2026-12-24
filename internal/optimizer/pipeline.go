@@ -1,20 +1,32 @@
 package optimizer
 
-import "fmt"
+import (
+	"fmt"
 
-// State carries the verified overlay values across optimization passes.
+	"github.com/riftonix/helmorph/internal/manifest"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+)
+
+// State carries the verified overlay values and per-resource optimization
+// tracking across optimization passes.
 type State struct {
-	Overlay map[string]any
+	Overlay             map[string]any
+	ExtraDeploy         map[manifest.ResourceKey]string
+	AdoptedKeys         map[string]map[string]bool
+	AdoptedSubchartKeys map[string]map[string]map[string]bool
+	AdoptedTopSections  map[string]bool
 }
 
 // Context supplies the read-only merged base layer and Helm-agnostic
 // operations required by verified optimization passes.
 type Context struct {
-	Base   map[string]any
-	Copy   func(map[string]any) map[string]any
-	Merge  func(...map[string]any) map[string]any
-	Render func(map[string]any) ([]byte, error)
-	Verify func(map[string]any) bool
+	Base            map[string]any
+	Targets         map[manifest.ResourceKey]*unstructured.Unstructured
+	Copy            func(map[string]any) map[string]any
+	Merge           func(...map[string]any) map[string]any
+	Render          func(map[string]any) ([]byte, error)
+	RenderResources func(map[string]any) ([]*unstructured.Unstructured, error)
+	Verify          func(map[string]any) bool
 }
 
 // Pass is a named semantics-preserving transformation over a verified overlay.

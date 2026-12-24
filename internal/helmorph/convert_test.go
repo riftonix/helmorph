@@ -2421,3 +2421,216 @@ func decodeValues(t *testing.T, data []byte) *unstructured.Unstructured {
 	}
 	return &unstructured.Unstructured{Object: object}
 }
+
+func TestConvertAdoptBasePass(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	loader := ocichart.DefaultLoader()
+	baseline := readTestData(t, "baseline-deployment.yaml")
+
+	t.Run("adopts base Deployment and extraDeploy CRD in strict mode while disabling extraneous Service", func(t *testing.T) {
+		t.Parallel()
+
+		base := []byte(`deployments:
+  web:
+    replicas: 3
+    containers:
+      app:
+        image: nginx
+        imageTag: "1.27.5"
+services:
+  extra:
+    ports:
+      - port: 80
+        targetPort: 8080
+extraDeploy:
+  base-pm: |
+    apiVersion: monitoring.coreos.com/v1
+    kind: PodMonitor
+    metadata:
+      name: prototype-web
+      namespace: {{ .Release.Namespace | quote }}
+    spec:
+      podMetricsEndpoints:
+        - path: /metrics
+          port: http
+`)
+		input := append(append([]byte{}, baseline...), []byte(`---
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: prototype-web
+  namespace: default
+spec:
+  podMetricsEndpoints:
+    - path: /metrics
+      port: http
+`)...)
+
+		out, err := Convert(ctx, loader, ConvertOptions{
+			Manifest:    input,
+			ReleaseName: testReleaseName,
+			BaseValues:  [][]byte{base},
+			Strict:      true,
+		})
+		if err != nil {
+			t.Fatalf("strict Convert failed: %v", err)
+		}
+		values := decodeValues(t, out).Object
+		if _, hasExtra := values["extraDeploy"]; hasExtra {
+			t.Fatalf("adopted CRD must not appear in overlay extraDeploy:\n%s", out)
+		}
+		if _, hasDeps := values["deployments"]; hasDeps {
+			t.Fatalf("adopted Deployment must not appear in overlay:\n%s", out)
+		}
+		disabled, found, err := unstructured.NestedBool(values, "services", "extra", "disabled")
+		if err != nil || !found || !disabled || len(values) != 1 {
+			t.Fatalf("expected only services.extra.disabled=true in overlay, got:\n%s", out)
+		}
+		if err := VerifyValues(ctx, loader, VerifyOptions{
+			BaseValues:  [][]byte{base},
+			Values:      out,
+			Reference:   input,
+			ReleaseName: testReleaseName,
+		}); err != nil {
+			t.Fatalf("VerifyValues failed: %v", err)
+		}
+	})
+
+	t.Run("adopts base Deployment while natively mapping new Service and ConfigMap", func(t *testing.T) {
+		t.Parallel()
+
+		base := []byte(`deployments:
+  web:
+    replicas: 3
+    containers:
+      app:
+        image: nginx
+        imageTag: "1.27.5"
+  old:
+    replicas: 1
+    containers:
+      app:
+        image: nginx
+        imageTag: "1.27.5"
+`)
+		input := append(append([]byte{}, baseline...), []byte(`---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prototype-web
+  namespace: default
+spec:
+  selector:
+    app.kubernetes.io/name: prototype
+    app.kubernetes.io/instance: prototype
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prototype-cfg
+  namespace: default
+data:
+  LOG_LEVEL: info
+`)...)
+
+		out, err := Convert(ctx, loader, ConvertOptions{
+			Manifest:    input,
+			ReleaseName: testReleaseName,
+			BaseValues:  [][]byte{base},
+			Strict:      true,
+		})
+		if err != nil {
+			t.Fatalf("strict Convert failed: %v", err)
+		}
+		values := decodeValues(t, out).Object
+		if _, hasExtra := values["extraDeploy"]; hasExtra {
+			t.Fatalf("unexpected extraDeploy fallback:\n%s", out)
+		}
+		if _, hasWeb, _ := unstructured.NestedFieldNoCopy(values, "deployments", "web"); hasWeb {
+			t.Fatalf("adopted deployments.web must not be emitted in overlay:\n%s", out)
+		}
+		if disabled, found, _ := unstructured.NestedBool(values, "deployments", "old", "disabled"); !found || !disabled {
+			t.Fatalf("expected deployments.old.disabled=true:\n%s", out)
+		}
+		if _, found, _ := unstructured.NestedMap(values, "services", "web"); !found {
+			t.Fatalf("expected native services.web:\n%s", out)
+		}
+		if _, found, _ := unstructured.NestedMap(values, "configMaps", "cfg"); !found {
+			t.Fatalf("expected native configMaps.cfg:\n%s", out)
+		}
+		if err := VerifyValues(ctx, loader, VerifyOptions{
+			BaseValues:  [][]byte{base},
+			Values:      out,
+			Reference:   input,
+			ReleaseName: testReleaseName,
+		}); err != nil {
+			t.Fatalf("VerifyValues failed: %v", err)
+		}
+	})
+
+	t.Run("adopts one base subchart route while disabling extraneous route", func(t *testing.T) {
+		t.Parallel()
+
+		base := []byte(`nuc-native-gateway:
+  enabled: true
+  httpRoutes:
+    route-a:
+      spec:
+        hostnames:
+          - a.example.com
+    route-b:
+      spec:
+        hostnames:
+          - b.example.com
+`)
+		input := []byte(`apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: route-a
+  namespace: prod
+spec:
+  hostnames:
+    - a.example.com
+`)
+		out, err := Convert(ctx, loader, ConvertOptions{
+			Manifest:    input,
+			ReleaseName: testReleaseName,
+			Namespace:   "prod",
+			BaseValues:  [][]byte{base},
+			Strict:      true,
+		})
+		if err != nil {
+			t.Fatalf("strict Convert failed: %v", err)
+		}
+		values := decodeValues(t, out).Object
+		gw, found, err := unstructured.NestedMap(values, "nuc-native-gateway")
+		if err != nil || !found || len(values) != 1 {
+			t.Fatalf("expected only nuc-native-gateway in overlay:\n%s", out)
+		}
+		if _, hasEnabled := gw["enabled"]; hasEnabled {
+			t.Fatalf("expected enabled omitted when subchart stays active:\n%s", out)
+		}
+		routes := gw["httpRoutes"].(map[string]any)
+		if _, hasA := routes["route-a"]; hasA {
+			t.Fatalf("expected adopted route-a omitted:\n%s", out)
+		}
+		if val, hasB := routes["route-b"]; !hasB || val != nil {
+			t.Fatalf("expected only route-b: null:\n%s", out)
+		}
+		if err := VerifyValues(ctx, loader, VerifyOptions{
+			BaseValues:  [][]byte{base},
+			Values:      out,
+			Reference:   input,
+			ReleaseName: testReleaseName,
+			Namespace:   "prod",
+		}); err != nil {
+			t.Fatalf("VerifyValues failed: %v", err)
+		}
+	})
+}
