@@ -36,7 +36,6 @@ type MapOptions struct {
 	RenderNamespace           string
 	Base                      map[string]any
 	BaseAdditive              map[string]WorkloadAdditive
-	ActiveBaseExtraDeploy     map[string]bool
 	ForceExtraDeploy          map[manifest.ResourceKey]string
 	Strict                    bool
 	DisableUnprefixedFallback bool
@@ -425,7 +424,7 @@ func MapResources(resources []*unstructured.Unstructured, opts MapOptions) (*Map
 	}
 
 	// Compute disablements for extraneous base resources via CUE #DisableBase.
-	disableMap, err := evaluateDisableBase(loaded.root, base, mappedKeys, mappedSubchartKeys, opts.ActiveBaseExtraDeploy)
+	disableMap, err := evaluateDisableBase(loaded.root, base, mappedKeys, mappedSubchartKeys)
 	if err != nil {
 		return nil, err
 	}
@@ -587,13 +586,7 @@ func evaluateDisableBase(
 	base map[string]any,
 	mappedKeys map[string]map[string]bool,
 	mappedSubchartKeys map[string]map[string]map[string]bool,
-	activeExtraDeploy map[string]bool,
 ) (map[string]any, error) {
-	filterExtra := activeExtraDeploy != nil
-	activeMap := activeExtraDeploy
-	if activeMap == nil {
-		activeMap = map[string]bool{}
-	}
 	if mappedSubchartKeys == nil {
 		mappedSubchartKeys = map[string]map[string]map[string]bool{}
 	}
@@ -601,8 +594,6 @@ func evaluateDisableBase(
 	inst = fillData(inst, "base", base)
 	inst = fillData(inst, "mappedKeys", mappedKeys)
 	inst = fillData(inst, "mappedSubchartKeys", mappedSubchartKeys)
-	inst = fillData(inst, "filterExtraDeploy", filterExtra)
-	inst = fillData(inst, "activeExtraDeploy", activeMap)
 
 	outVal := inst.LookupPath(cue.ParsePath("output"))
 	if err := outVal.Validate(cue.Concrete(true)); err != nil {

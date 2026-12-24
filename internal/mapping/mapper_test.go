@@ -461,7 +461,6 @@ func TestMapResourcesUnprefixedFallbackAndExtraDeploy(t *testing.T) {
 				"inactive-cond": "{{- if .Values.enabled }}...{{- end }}",
 			},
 		},
-		ActiveBaseExtraDeploy: map[string]bool{}, // none active
 	})
 	if err != nil {
 		t.Fatalf("MapResources failed: %v", err)
@@ -475,8 +474,8 @@ func TestMapResourcesUnprefixedFallbackAndExtraDeploy(t *testing.T) {
 	}
 
 	extra := res.Overlay["extraDeploy"].(map[string]any)
-	if _, exists := extra["inactive-cond"]; exists {
-		t.Fatalf("inactive conditional base extraDeploy must not be nullified: %#v", extra)
+	if val, exists := extra["inactive-cond"]; !exists || val != nil {
+		t.Fatalf("expected #DisableBase to nullify base extraDeploy entry (pruned later by optimizer): exists=%v val=%#v", exists, val)
 	}
 	pmObj := extra["podmonitor-web"].(map[string]any)
 	pmMeta := pmObj["metadata"].(map[string]any)
