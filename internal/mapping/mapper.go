@@ -32,13 +32,17 @@ var (
 
 // MapOptions configures multi-resource NXS CUE mapping.
 type MapOptions struct {
-	ReleaseName               string
-	RenderNamespace           string
-	Base                      map[string]any
-	BaseAdditive              map[string]WorkloadAdditive
-	ForceExtraDeploy          map[manifest.ResourceKey]string
-	Strict                    bool
-	DisableUnprefixedFallback bool
+	ReleaseName                        string
+	RenderNamespace                    string
+	Base                               map[string]any
+	BaseAdditive                       map[string]WorkloadAdditive
+	PreservedBaseKeys                  map[string]map[string]bool
+	PreservedSubchartKeys              map[string]map[string]map[string]bool
+	PreservedTopSections               map[string]bool
+	HasExternalWorkloadWithoutChecksum bool
+	ForceExtraDeploy                   map[manifest.ResourceKey]string
+	Strict                             bool
+	DisableUnprefixedFallback          bool
 }
 
 // ResourceDecision records how one input resource was mapped.
@@ -210,7 +214,35 @@ func MapResources(resources []*unstructured.Unstructured, opts MapOptions) (*Map
 
 	overlay := map[string]any{}
 	mappedKeys := map[string]map[string]bool{}
+	for sec, keys := range opts.PreservedBaseKeys {
+		if len(keys) == 0 {
+			continue
+		}
+		mappedKeys[sec] = make(map[string]bool, len(keys))
+		for k, v := range keys {
+			if v {
+				mappedKeys[sec][k] = true
+			}
+		}
+	}
 	mappedSubchartKeys := map[string]map[string]map[string]bool{}
+	for sub, cols := range opts.PreservedSubchartKeys {
+		if len(cols) == 0 {
+			continue
+		}
+		mappedSubchartKeys[sub] = make(map[string]map[string]bool, len(cols))
+		for col, keys := range cols {
+			if len(keys) == 0 {
+				continue
+			}
+			mappedSubchartKeys[sub][col] = make(map[string]bool, len(keys))
+			for k, v := range keys {
+				if v {
+					mappedSubchartKeys[sub][col][k] = true
+				}
+			}
+		}
+	}
 	decisions := make([]ResourceDecision, 0, len(pairs))
 
 	type subchartNameKey struct {
@@ -242,7 +274,7 @@ func MapResources(resources []*unstructured.Unstructured, opts MapOptions) (*Map
 	sectionAdditiveStates := map[string][]additiveMatchState{}
 	hasNativeConfigOrSecretWithoutHook := false
 	hasNativeConfigOrSecret := false
-	hasNativeWorkloadWithoutChecksum := false
+	hasNativeWorkloadWithoutChecksum := opts.HasExternalWorkloadWithoutChecksum
 
 	for _, p := range pairs {
 		if reason, forced := opts.ForceExtraDeploy[p.key]; forced {
@@ -427,6 +459,11 @@ func MapResources(resources []*unstructured.Unstructured, opts MapOptions) (*Map
 	disableMap, err := evaluateDisableBase(loaded.root, base, mappedKeys, mappedSubchartKeys)
 	if err != nil {
 		return nil, err
+	}
+	for sec, preserved := range opts.PreservedTopSections {
+		if preserved {
+			delete(disableMap, sec)
+		}
 	}
 	mergeOverlay(overlay, disableMap)
 
@@ -712,6 +749,20 @@ func setGenericField(overlay map[string]any, key string, val any) {
 		overlay["generic"] = gen
 	}
 	gen[key] = val
+}
+
+// IsWorkloadWithoutChecksum reports whether res is a Kubernetes workload
+// subject to NXS autoRolloutChecksums that has no checksum/* pod annotation.
+func IsWorkloadWithoutChecksum(res *unstructured.Unstructured) bool {
+	if res == nil {
+		return false
+	}
+	switch res.GetKind() {
+	case "Deployment", "StatefulSet", "DaemonSet", "Pod", "Job", "CronJob":
+		return !hasChecksumPodAnnotation(res)
+	default:
+		return false
+	}
 }
 
 func hasChecksumPodAnnotation(res *unstructured.Unstructured) bool {

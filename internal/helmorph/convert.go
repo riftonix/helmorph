@@ -56,59 +56,98 @@ func Convert(ctx context.Context, loader *ocichart.Loader, opts ConvertOptions) 
 	}
 	mergedBase := mergeValueMaps(baseLayers...)
 
-	forceExtraDeploy := map[manifest.ResourceKey]string{}
-	mapOpts := mapping.MapOptions{
-		ReleaseName:      releaseName,
-		RenderNamespace:  renderNamespace,
-		Base:             mergedBase,
-		ForceExtraDeploy: forceExtraDeploy,
-		Strict:           opts.Strict,
-	}
+	var optCtx optimizer.Context
+	mappingResources := parsed.Resources
+	var preservedKeys map[string]map[string]bool
+	var preservedSubcharts map[string]map[string]map[string]bool
+	var preservedTop map[string]bool
+	hasAdoptedWorkloadWithoutChecksum := false
+	usedPartialAdoption := false
+
 	if len(opts.BaseValues) > 0 {
-		probeBase(loaded, parsed.Resources, &mapOpts)
+		optCtx = newOptimizerContext(loaded, mergedBase, parsed.Resources, releaseName, renderNamespace)
+		baseline, baseErr := mapping.BuildExtraDeployBaseline(parsed.Resources, mapping.BaselineOptions{
+			RenderNamespace: renderNamespace,
+			Base:            mergedBase,
+		})
+		if baseErr != nil {
+			return nil, fmt.Errorf("convert baseline: %w", baseErr)
+		}
+		extraMap := make(map[manifest.ResourceKey]string, len(baseline.Decisions))
+		for _, d := range baseline.Decisions {
+			extraMap[d.Key] = d.EntryKey
+		}
+		adoptedState, optErr := optimizer.Run(optCtx, optimizer.State{
+			Overlay:     baseline.Overlay,
+			ExtraDeploy: extraMap,
+		}, optimizer.AdoptBasePass{})
+		if optErr != nil {
+			return nil, optErr
+		}
+		if len(adoptedState.ExtraDeploy) == 0 {
+			prunedState, pruneErr := optimizer.Run(optCtx, adoptedState, optimizer.PrunePass{})
+			if pruneErr != nil {
+				return nil, pruneErr
+			}
+			finalReport, verifyErr := renderAndVerifySet(loaded, mergeValueMaps(mergedBase, prunedState.Overlay), parsed.Resources, releaseName, renderNamespace)
+			if verifyErr != nil {
+				return nil, verifyErr
+			}
+			if !finalReport.OK() {
+				return nil, finalReport.Err()
+			}
+			output, marshalErr := yaml.Marshal(prunedState.Overlay)
+			if marshalErr != nil {
+				return nil, fmt.Errorf("serialize values: %w", marshalErr)
+			}
+			return output, nil
+		}
+		if len(adoptedState.ExtraDeploy) < len(extraMap) {
+			usedPartialAdoption = true
+			preservedKeys = adoptedState.AdoptedKeys
+			preservedSubcharts = adoptedState.AdoptedSubchartKeys
+			preservedTop = adoptedState.AdoptedTopSections
+			remaining := make([]*unstructured.Unstructured, 0, len(adoptedState.ExtraDeploy))
+			for _, r := range parsed.Resources {
+				if r == nil {
+					continue
+				}
+				norm := manifest.NormalizeResource(r, renderNamespace)
+				if _, stillExtra := adoptedState.ExtraDeploy[manifest.KeyOf(norm)]; stillExtra {
+					remaining = append(remaining, r)
+				} else if mapping.IsWorkloadWithoutChecksum(r) {
+					hasAdoptedWorkloadWithoutChecksum = true
+				}
+			}
+			mappingResources = remaining
+		}
 	}
-	maxIterations := len(parsed.Resources) + 2
 
-	var result *mapping.MapResult
-	for iter := 0; iter < maxIterations; iter++ {
-		var report *manifest.VerifyReport
-		var renderErr error
-		result, err = mapping.MapResources(parsed.Resources, mapOpts)
-		if err == nil {
-			report, renderErr = renderAndVerifySet(loaded, mergeValueMaps(mergedBase, result.Overlay), parsed.Resources, releaseName, renderNamespace)
-			if renderErr == nil && report.OK() {
-				break
-			}
+	result, err := runMappingLoop(loaded, mergedBase, mappingResources, parsed.Resources, mapping.MapOptions{
+		ReleaseName:                        releaseName,
+		RenderNamespace:                    renderNamespace,
+		Base:                               mergedBase,
+		PreservedBaseKeys:                  preservedKeys,
+		PreservedSubchartKeys:              preservedSubcharts,
+		PreservedTopSections:               preservedTop,
+		HasExternalWorkloadWithoutChecksum: hasAdoptedWorkloadWithoutChecksum,
+		Strict:                             opts.Strict,
+	}, len(opts.BaseValues) > 0)
+	if err != nil && usedPartialAdoption {
+		// Retry without partial adoption in case global naming/settings for the
+		// remaining resources interacted with an adopted base resource.
+		if fullResult, fullErr := runMappingLoop(loaded, mergedBase, parsed.Resources, parsed.Resources, mapping.MapOptions{
+			ReleaseName:     releaseName,
+			RenderNamespace: renderNamespace,
+			Base:            mergedBase,
+			Strict:          opts.Strict,
+		}, len(opts.BaseValues) > 0); fullErr == nil {
+			result = fullResult
+			err = nil
 		}
-
-		if iter == 0 {
-			if candidate := trySelectorNameOverride(loaded, parsed.Resources, mapOpts); candidate != nil {
-				result = candidate
-				break
-			}
-		}
-		if err != nil {
-			return nil, fmt.Errorf("convert: %w", err)
-		}
-		if renderErr != nil {
-			if opts.Strict {
-				return nil, renderErr
-			}
-			added := isolateRenderFailures(loaded, mergedBase, parsed.Resources, result.Decisions, forceExtraDeploy, releaseName, renderNamespace, renderErr)
-			if !added {
-				return nil, renderErr
-			}
-			continue
-		}
-
-		if opts.Strict {
-			return nil, report.Err()
-		}
-
-		added := recordMismatchedFallbacks(result.Decisions, report, forceExtraDeploy)
-		if !added {
-			return nil, report.Err()
-		}
+	}
+	if err != nil {
+		return nil, err
 	}
 
 	overlay := result.Overlay
@@ -121,7 +160,6 @@ func Convert(ctx context.Context, loader *ocichart.Loader, opts ConvertOptions) 
 	}
 
 	if len(opts.BaseValues) > 0 {
-		optCtx := newOptimizerContext(loaded, mergedBase, parsed.Resources, releaseName, renderNamespace)
 		optState, err := optimizer.Run(optCtx, optimizer.State{Overlay: overlay}, optimizer.PrunePass{})
 		if err != nil {
 			return nil, err
@@ -151,6 +189,70 @@ func Convert(ctx context.Context, loader *ocichart.Loader, opts ConvertOptions) 
 	return output, nil
 }
 
+func runMappingLoop(
+	loaded *chart.Chart,
+	mergedBase map[string]any,
+	mappingResources []*unstructured.Unstructured,
+	allTargets []*unstructured.Unstructured,
+	mapOpts mapping.MapOptions,
+	hasBaseValues bool,
+) (*mapping.MapResult, error) {
+	forceExtraDeploy := map[manifest.ResourceKey]string{}
+	mapOpts.ForceExtraDeploy = forceExtraDeploy
+	if hasBaseValues {
+		probeBase(loaded, mappingResources, &mapOpts)
+	}
+	maxIterations := len(mappingResources) + 2
+
+	var result *mapping.MapResult
+	for iter := 0; iter < maxIterations; iter++ {
+		var report *manifest.VerifyReport
+		var renderErr error
+		var err error
+		result, err = mapping.MapResources(mappingResources, mapOpts)
+		if err == nil {
+			report, renderErr = renderAndVerifySet(loaded, mergeValueMaps(mergedBase, result.Overlay), allTargets, mapOpts.ReleaseName, mapOpts.RenderNamespace)
+			if renderErr == nil && report.OK() {
+				return result, nil
+			}
+		}
+
+		if iter == 0 {
+			fullOpts := mapOpts
+			fullOpts.PreservedBaseKeys = nil
+			fullOpts.PreservedSubchartKeys = nil
+			fullOpts.PreservedTopSections = nil
+			fullOpts.HasExternalWorkloadWithoutChecksum = false
+			if candidate := trySelectorNameOverride(loaded, allTargets, fullOpts); candidate != nil {
+				return candidate, nil
+			}
+		}
+		if err != nil {
+			return nil, fmt.Errorf("convert: %w", err)
+		}
+		if renderErr != nil {
+			if mapOpts.Strict {
+				return nil, renderErr
+			}
+			added := isolateRenderFailures(loaded, mergedBase, mappingResources, result.Decisions, forceExtraDeploy, mapOpts.ReleaseName, mapOpts.RenderNamespace, renderErr)
+			if !added {
+				return nil, renderErr
+			}
+			continue
+		}
+
+		if mapOpts.Strict {
+			return nil, report.Err()
+		}
+
+		added := recordMismatchedFallbacks(result.Decisions, report, forceExtraDeploy)
+		if !added {
+			return nil, report.Err()
+		}
+	}
+	return result, nil
+}
+
 func newOptimizerContext(loaded *chart.Chart, mergedBase map[string]any, targets []*unstructured.Unstructured, releaseName, renderNamespace string) optimizer.Context {
 	probeNamespace := renderNamespace
 	if probeNamespace == "" && len(targets) > 0 {
@@ -159,12 +261,40 @@ func newOptimizerContext(loaded *chart.Chart, mergedBase map[string]any, targets
 	if probeNamespace == "" {
 		probeNamespace = "default"
 	}
+	verifyNamespace := renderNamespace
+	if verifyNamespace == "" {
+		verifyNamespace = "default"
+	}
+	targetMap := make(map[manifest.ResourceKey]*unstructured.Unstructured, len(targets))
+	for _, r := range targets {
+		if r == nil {
+			continue
+		}
+		norm := manifest.NormalizeResource(r, verifyNamespace)
+		targetMap[manifest.KeyOf(norm)] = norm
+	}
 	return optimizer.Context{
-		Base:  mergedBase,
-		Copy:  deepCopyMap,
-		Merge: mergeValueMaps,
+		Base:    mergedBase,
+		Targets: targetMap,
+		Copy:    deepCopyMap,
+		Merge:   mergeValueMaps,
 		Render: func(values map[string]any) ([]byte, error) {
 			return renderMap(loaded, values, releaseName, probeNamespace)
+		},
+		RenderResources: func(values map[string]any) ([]*unstructured.Unstructured, error) {
+			renderedYAML, err := renderMap(loaded, values, releaseName, verifyNamespace)
+			if err != nil {
+				return nil, err
+			}
+			decoded, err := manifest.Decode(renderedYAML)
+			if err != nil {
+				return nil, err
+			}
+			normalized := make([]*unstructured.Unstructured, 0, len(decoded))
+			for _, r := range decoded {
+				normalized = append(normalized, manifest.NormalizeResource(r, verifyNamespace))
+			}
+			return normalized, nil
 		},
 		Verify: func(values map[string]any) bool {
 			report, err := renderAndVerifySet(loaded, values, targets, releaseName, renderNamespace)
