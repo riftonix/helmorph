@@ -336,3 +336,34 @@ func TestNormalizeResourceKindDefaults(t *testing.T) {
 		}
 	})
 }
+
+func TestCanonicalizeValueNonMutating(t *testing.T) {
+	t.Parallel()
+
+	inner := map[string]any{"port": int(8080), "weight": float64(5), "ratio": float64(1.5)}
+	slice := []any{inner, uint32(42)}
+	input := map[string]any{"items": slice, "count": int32(3)}
+
+	got := CanonicalizeValue(input)
+	want := map[string]any{
+		"items": []any{
+			map[string]any{"port": int64(8080), "weight": int64(5), "ratio": float64(1.5)},
+			int64(42),
+		},
+		"count": int64(3),
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Fatalf("CanonicalizeValue mismatch (-want +got):\n%s", diff)
+	}
+
+	// Verify input maps and slices were not mutated in place.
+	if _, ok := inner["port"].(int); !ok {
+		t.Fatalf("expected input inner[port] to remain int, got %T", inner["port"])
+	}
+	if _, ok := slice[1].(uint32); !ok {
+		t.Fatalf("expected input slice[1] to remain uint32, got %T", slice[1])
+	}
+	if _, ok := input["count"].(int32); !ok {
+		t.Fatalf("expected input count to remain int32, got %T", input["count"])
+	}
+}

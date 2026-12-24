@@ -319,6 +319,27 @@ func deleteEmptySlice(parent map[string]any, field string) {
 	}
 }
 
+// CanonicalizeValue returns a deep-copied, numerically canonicalized version of v
+// matching NormalizeResource's numeric normalization without mutating v.
+func CanonicalizeValue(v any) any {
+	switch typed := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(typed))
+		for k, item := range typed {
+			out[k] = CanonicalizeValue(item)
+		}
+		return out
+	case []any:
+		out := make([]any, len(typed))
+		for i, item := range typed {
+			out[i] = CanonicalizeValue(item)
+		}
+		return out
+	default:
+		return canonicalizeScalar(v)
+	}
+}
+
 func canonicalizeMap(m map[string]any) map[string]any {
 	for k, v := range m {
 		m[k] = canonicalizeValue(v)
@@ -335,6 +356,13 @@ func canonicalizeValue(v any) any {
 			typed[i] = canonicalizeValue(item)
 		}
 		return typed
+	default:
+		return canonicalizeScalar(v)
+	}
+}
+
+func canonicalizeScalar(v any) any {
+	switch typed := v.(type) {
 	case int:
 		return int64(typed)
 	case int32:

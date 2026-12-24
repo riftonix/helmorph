@@ -170,3 +170,74 @@ import (
 		false,
 	][0]
 }
+
+// #workloadGeneralSection maps NXS workload sections to their <section>General keys.
+#workloadGeneralSection: {
+	deployments:  "deploymentsGeneral"
+	statefulSets: "statefulSetsGeneral"
+	daemonSets:   "daemonSetsGeneral"
+	pods:         "podsGeneral"
+	jobs:         "jobsGeneral"
+	cronJobs:     "cronJobsGeneral"
+	hooks:        "hooksGeneral"
+}
+
+// #AdditiveListRule describes how nxs-universal-chart concatenates inherited
+// list fields (<section>General / generic) with local workload/container values.
+#AdditiveListRule: {
+	manifestField:         string
+	overlayField:          string
+	target:                "pod" | "container"
+	includeInitContainers: bool | *false
+	inheritedPosition:     "prepend" | "append"
+	baseLocalFields:       [...string] | *[overlayField]
+	generalFields:         [...string] | *[]
+	genericFields:         [...string] | *[]
+}
+
+// #workloadAdditiveLists declares additive NXS workload and container lists
+// matching nxs-universal-chart nuc-common template concatenation order.
+#workloadAdditiveLists: [string]: #AdditiveListRule
+#workloadAdditiveLists: {
+	volumes: {
+		manifestField:     "volumes"
+		overlayField:      "extraVolumes"
+		target:            "pod"
+		inheritedPosition: "append"
+		baseLocalFields:   ["extraVolumes", "volumes"]
+		generalFields:     ["extraVolumes", "volumes"]
+		genericFields:     ["extraVolumes", "volumes"]
+	}
+	imagePullSecrets: {
+		manifestField:     "imagePullSecrets"
+		overlayField:      "extraImagePullSecrets"
+		target:            "pod"
+		inheritedPosition: "append"
+		baseLocalFields:   ["extraImagePullSecrets", "imagePullSecrets"]
+		genericFields:     ["extraImagePullSecrets"]
+	}
+	env: {
+		manifestField:     "env"
+		overlayField:      "env"
+		target:            "container"
+		inheritedPosition: "prepend"
+		generalFields:     ["env"]
+	}
+	envFrom: {
+		manifestField:     "envFrom"
+		overlayField:      "envFrom"
+		target:            "container"
+		inheritedPosition: "prepend"
+		generalFields:     ["envFrom"]
+	}
+	volumeMounts: {
+		manifestField:         "volumeMounts"
+		overlayField:          "volumeMounts"
+		target:                "container"
+		includeInitContainers: true
+		inheritedPosition:     "append"
+		baseLocalFields:       ["volumeMounts", "extraVolumeMounts"]
+		generalFields:         ["volumeMounts", "extraVolumeMounts"]
+		genericFields:         ["volumeMounts", "extraVolumeMounts"]
+	}
+}

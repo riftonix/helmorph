@@ -2688,4 +2688,72 @@ spec:
 			t.Fatalf("VerifyValues failed: %v", err)
 		}
 	})
+
+	t.Run("reconciled workload stays native including extraImagePullSecrets while sibling falls back on render mismatch", func(t *testing.T) {
+		t.Parallel()
+
+		base := []byte(`generic:
+  extraVolumes: [{name: kerb, emptyDir: {}}]
+  volumeMounts: [{name: kerb, mountPath: /etc/kerb}]
+  extraImagePullSecrets: [{name: regcred}]
+deploymentsGeneral:
+  replicas: 2
+  envFrom: [{configMapRef: {name: shared-tracing}}]
+`)
+		input := []byte(`apiVersion: apps/v1
+kind: Deployment
+metadata: {name: prototype-web, namespace: default}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app.kubernetes.io/name: prototype, app.kubernetes.io/instance: prototype}}
+  template:
+    metadata: {labels: {app.kubernetes.io/name: prototype, app.kubernetes.io/instance: prototype}}
+    spec:
+      imagePullSecrets: [{name: regcred}]
+      volumes: [{name: kerb, emptyDir: {}}]
+      containers:
+        - name: app
+          image: nginx:1.27.5
+          env: [{name: SERVICE_ENV, value: web}]
+          envFrom: [{configMapRef: {name: shared-tracing}}]
+          volumeMounts: [{name: kerb, mountPath: /etc/kerb}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: prototype-broken, namespace: default}
+spec:
+  selector: {matchLabels: {app.kubernetes.io/name: prototype, app.kubernetes.io/instance: prototype}}
+  template:
+    metadata: {labels: {app.kubernetes.io/name: prototype, app.kubernetes.io/instance: prototype}}
+    spec:
+      containers: [{name: app, image: nginx:1.27.5}]
+`)
+
+		out, err := Convert(ctx, loader, ConvertOptions{
+			Manifest:    input,
+			ReleaseName: testReleaseName,
+			BaseValues:  [][]byte{base},
+		})
+		if err != nil {
+			t.Fatalf("Convert failed: %v", err)
+		}
+		values := decodeValues(t, out).Object
+		web, found, _ := unstructured.NestedMap(values, "deployments", "web")
+		appC, appFound, _ := unstructured.NestedMap(values, "deployments", "web", "containers", "app")
+		_, brokenFallback, _ := unstructured.NestedMap(values, "extraDeploy", "deployment-prototype-broken")
+		if !found || !appFound || !brokenFallback {
+			t.Fatalf("expected native web and fallback broken:\n%s", out)
+		}
+		if web["extraVolumes"] != nil || web["extraImagePullSecrets"] != nil || appC["envFrom"] != nil || appC["volumeMounts"] != nil {
+			t.Fatalf("expected inherited lists reconciled out of deployments.web:\n%s", out)
+		}
+		if err := VerifyValues(ctx, loader, VerifyOptions{
+			BaseValues:  [][]byte{base},
+			Values:      out,
+			Reference:   input,
+			ReleaseName: testReleaseName,
+		}); err != nil {
+			t.Fatalf("VerifyValues failed: %v", err)
+		}
+	})
 }

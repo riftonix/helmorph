@@ -63,17 +63,29 @@ func VerifyValues(ctx context.Context, loader *ocichart.Loader, opts VerifyOptio
 }
 
 func renderAndVerifySet(loaded *chart.Chart, values map[string]any, references []*unstructured.Unstructured, releaseName, renderNamespace string) (*manifest.VerifyReport, error) {
+	report, _, err := renderAndVerifySetWithResources(loaded, values, references, releaseName, renderNamespace)
+	return report, err
+}
+
+func renderAndVerifySetWithResources(loaded *chart.Chart, values map[string]any, references []*unstructured.Unstructured, releaseName, renderNamespace string) (*manifest.VerifyReport, []*unstructured.Unstructured, error) {
 	namespace := renderNamespace
 	if namespace == "" {
 		namespace = metav1.NamespaceDefault
 	}
 	renderedYAML, err := renderMap(loaded, values, releaseName, namespace)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	rendered, err := manifest.Decode(renderedYAML)
 	if err != nil {
-		return nil, fmt.Errorf("read rendered resources: %w", err)
+		return nil, nil, fmt.Errorf("read rendered resources: %w", err)
 	}
-	return manifest.VerifySet(references, rendered, namespace), nil
+	normalized := make([]*unstructured.Unstructured, 0, len(rendered))
+	for _, r := range rendered {
+		if r == nil {
+			continue
+		}
+		normalized = append(normalized, manifest.NormalizeResource(r, namespace))
+	}
+	return manifest.VerifySet(references, normalized, namespace), normalized, nil
 }

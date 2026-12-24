@@ -71,7 +71,7 @@ func Convert(ctx context.Context, loader *ocichart.Loader, opts ConvertOptions) 
 	optCtx := newOptimizerContext(loaded, mergedBase, parsed.Resources, releaseName, renderNamespace)
 	passes := []optimizer.Pass{
 		optimizer.AdoptBasePass{Candidates: buildNXSAdoptCandidates},
-		newNativeLiftPass(loaded, mergedBase, parsed.Resources, releaseName, renderNamespace, len(opts.BaseValues) > 0, opts.Strict),
+		newNativeLiftPass(loaded, mergedBase, parsed.Resources, optCtx.Targets, releaseName, renderNamespace, len(opts.BaseValues) > 0, opts.Strict),
 	}
 	if len(opts.BaseValues) > 0 {
 		passes = append(passes, optimizer.PrunePass{})
@@ -110,13 +110,10 @@ func newNativeLiftPass(
 	loaded *chart.Chart,
 	mergedBase map[string]any,
 	allTargets []*unstructured.Unstructured,
+	targetMap map[manifest.ResourceKey]*unstructured.Unstructured,
 	releaseName, renderNamespace string,
 	hasBaseValues, strict bool,
 ) optimizer.NativeLiftPass {
-	// Cache base additive probes per distinct target subset (partial vs full).
-	var probedPartial, probedFull bool
-	var partialAdditive, fullAdditive map[string]mapping.WorkloadAdditive
-
 	selectTargets := func(keys map[manifest.ResourceKey]bool) ([]*unstructured.Unstructured, bool) {
 		if keys == nil {
 			return allTargets, false
@@ -137,6 +134,13 @@ func newNativeLiftPass(
 		return subset, hasAdoptedWorkloadWithoutChecksum
 	}
 
+	var reconcileFn func(map[string]any, []optimizer.LiftDecision, []*unstructured.Unstructured, map[string]map[string]bool) (map[string]any, bool)
+	if hasBaseValues {
+		reconcileFn = func(overlay map[string]any, decisions []optimizer.LiftDecision, rendered []*unstructured.Unstructured, adoptedKeys map[string]map[string]bool) (map[string]any, bool) {
+			return mapping.ReconcileRenderedWorkloads(overlay, mergedBase, toMappingDecisions(decisions), targetMap, rendered, adoptedKeys)
+		}
+	}
+
 	return optimizer.NativeLiftPass{
 		Strict: strict,
 		Ops: optimizer.LiftOps{
@@ -153,29 +157,15 @@ func newNativeLiftPass(
 					ForceExtraDeploy:                   req.ForceExtraDeploy,
 					Strict:                             req.Strict,
 				}
-				if hasBaseValues {
-					if req.TargetKeys != nil {
-						if !probedPartial {
-							partialAdditive = probeBaseAdditive(loaded, mergedBase, resources, releaseName, renderNamespace)
-							probedPartial = true
-						}
-						mapOpts.BaseAdditive = partialAdditive
-					} else {
-						if !probedFull {
-							fullAdditive = probeBaseAdditive(loaded, mergedBase, resources, releaseName, renderNamespace)
-							probedFull = true
-						}
-						mapOpts.BaseAdditive = fullAdditive
-					}
-				}
 				res, err := mapping.MapResources(resources, mapOpts)
 				if err != nil {
 					return nil, err
 				}
 				return toOptimizerLiftResult(res), nil
 			},
+			Reconcile: reconcileFn,
 			TryNameOverride: func() (*optimizer.LiftResult, bool) {
-				cand := trySelectorNameOverride(loaded, allTargets, mapping.MapOptions{
+				cand := trySelectorNameOverride(loaded, allTargets, targetMap, mapping.MapOptions{
 					ReleaseName:     releaseName,
 					RenderNamespace: renderNamespace,
 					Base:            mergedBase,
@@ -277,8 +267,8 @@ func newOptimizerContext(loaded *chart.Chart, mergedBase map[string]any, targets
 		norm := manifest.NormalizeResource(r, verifyNamespace)
 		targetMap[manifest.KeyOf(norm)] = norm
 	}
-	verifyReport := func(values map[string]any) (*manifest.VerifyReport, error) {
-		return renderAndVerifySet(loaded, values, targets, releaseName, renderNamespace)
+	verifyReport := func(values map[string]any) (*manifest.VerifyReport, []*unstructured.Unstructured, error) {
+		return renderAndVerifySetWithResources(loaded, values, targets, releaseName, renderNamespace)
 	}
 	return optimizer.Context{
 		Base:    mergedBase,
@@ -304,7 +294,7 @@ func newOptimizerContext(loaded *chart.Chart, mergedBase map[string]any, targets
 			return normalized, nil
 		},
 		Verify: func(values map[string]any) bool {
-			report, err := verifyReport(values)
+			report, _, err := verifyReport(values)
 			return err == nil && report.OK()
 		},
 		VerifyReport: verifyReport,
@@ -313,48 +303,38 @@ func newOptimizerContext(loaded *chart.Chart, mergedBase map[string]any, targets
 
 // Try once before fallback. A failed guess must leave the original diagnostics
 // and the user-supplied base used for pruning unchanged.
-func trySelectorNameOverride(loaded *chart.Chart, resources []*unstructured.Unstructured, opts mapping.MapOptions) *mapping.MapResult {
+func trySelectorNameOverride(loaded *chart.Chart, resources []*unstructured.Unstructured, targets map[manifest.ResourceKey]*unstructured.Unstructured, opts mapping.MapOptions) *mapping.MapResult {
 	name := mapping.SelectorNameOverride(resources, opts)
 	if name == "" {
 		return nil
 	}
 	base := opts.Base
 	opts.Base = mergeValueMaps(base, map[string]any{"nameOverride": name})
-	// Base templates may depend on the new name, as may native resource keys.
-	opts.BaseAdditive = probeBaseAdditive(loaded, opts.Base, resources, opts.ReleaseName, opts.RenderNamespace)
 	candidate, err := mapping.MapResources(resources, opts)
 	if err != nil {
 		return nil
 	}
 	candidate.Overlay["nameOverride"] = name
-	report, err := renderAndVerifySet(loaded, mergeValueMaps(base, candidate.Overlay), resources, opts.ReleaseName, opts.RenderNamespace)
-	if err != nil || !report.OK() {
+	report, rendered, err := renderAndVerifySetWithResources(loaded, mergeValueMaps(base, candidate.Overlay), resources, opts.ReleaseName, opts.RenderNamespace)
+	if err != nil {
 		return nil
 	}
+	if report.OK() {
+		return candidate
+	}
+	if len(base) == 0 {
+		return nil
+	}
+	reconciled, changed := mapping.ReconcileRenderedWorkloads(candidate.Overlay, base, candidate.Decisions, targets, rendered, nil)
+	if !changed {
+		return nil
+	}
+	recReport, _, recErr := renderAndVerifySetWithResources(loaded, mergeValueMaps(base, reconciled), resources, opts.ReleaseName, opts.RenderNamespace)
+	if recErr != nil || !recReport.OK() {
+		return nil
+	}
+	candidate.Overlay = reconciled
 	return candidate
-}
-
-func probeBaseAdditive(loaded *chart.Chart, mergedBase map[string]any, resources []*unstructured.Unstructured, releaseName, renderNamespace string) map[string]mapping.WorkloadAdditive {
-	specs := mapping.BaseProbeSpecs(mergedBase, resources)
-	if len(specs) == 0 {
-		return nil
-	}
-	out := map[string]mapping.WorkloadAdditive{}
-	for _, spec := range specs {
-		renderedYAML, err := renderMap(loaded, mergeValueMaps(mergedBase, spec.Overlay), releaseName, renderNamespace)
-		if err != nil {
-			continue
-		}
-		decoded, err := manifest.Decode(renderedYAML)
-		if err != nil {
-			continue
-		}
-		add := mapping.ExtractWorkloadAdditive(spec, decoded)
-		if len(add.Annotations) > 0 || len(add.PodAnnotations) > 0 || len(add.Env) > 0 || len(add.EnvFrom) > 0 || len(add.Volumes) > 0 || len(add.VolumeMounts) > 0 {
-			out[spec.Section] = add
-		}
-	}
-	return out
 }
 
 func isolateRenderFailures(
