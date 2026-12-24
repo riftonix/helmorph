@@ -38,7 +38,7 @@ type Context struct {
 	Render          func(map[string]any) ([]byte, error)
 	RenderResources func(map[string]any) ([]*unstructured.Unstructured, error)
 	Verify          func(map[string]any) bool
-	VerifyReport    func(map[string]any) (*manifest.VerifyReport, error)
+	VerifyReport    func(map[string]any) (*manifest.VerifyReport, []*unstructured.Unstructured, error)
 }
 
 // Pass is a named semantics-preserving transformation over a verified overlay.

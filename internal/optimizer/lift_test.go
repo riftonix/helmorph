@@ -48,8 +48,8 @@ func TestNativeLiftPass(t *testing.T) {
 
 		ctx := Context{
 			Merge: testMerge,
-			VerifyReport: func(map[string]any) (*manifest.VerifyReport, error) {
-				return &manifest.VerifyReport{}, nil
+			VerifyReport: func(map[string]any) (*manifest.VerifyReport, []*unstructured.Unstructured, error) {
+				return &manifest.VerifyReport{}, nil, nil
 			},
 		}
 		pass := NativeLiftPass{
@@ -83,10 +83,10 @@ func TestNativeLiftPass(t *testing.T) {
 
 		ctx := Context{
 			Merge: testMerge,
-			VerifyReport: func(map[string]any) (*manifest.VerifyReport, error) {
+			VerifyReport: func(map[string]any) (*manifest.VerifyReport, []*unstructured.Unstructured, error) {
 				return &manifest.VerifyReport{
 					Mismatches: []manifest.ResourceMismatch{{Key: depKey, Kind: manifest.MismatchDiff, Reason: "spec.selector"}},
-				}, nil
+				}, nil, nil
 			},
 		}
 		pass := NativeLiftPass{
@@ -122,7 +122,7 @@ func TestNativeLiftPass(t *testing.T) {
 
 		ctx := Context{
 			Merge: testMerge,
-			VerifyReport: func(v map[string]any) (*manifest.VerifyReport, error) {
+			VerifyReport: func(v map[string]any) (*manifest.VerifyReport, []*unstructured.Unstructured, error) {
 				var mismatches []manifest.ResourceMismatch
 				if v["svcNative"] == true {
 					mismatches = append(mismatches, manifest.ResourceMismatch{
@@ -134,7 +134,7 @@ func TestNativeLiftPass(t *testing.T) {
 						Key: headlessKey, Identity: "v1 default/db Service", Kind: manifest.MismatchUnexpected,
 					})
 				}
-				return &manifest.VerifyReport{Mismatches: mismatches}, nil
+				return &manifest.VerifyReport{Mismatches: mismatches}, nil, nil
 			},
 		}
 		pass := NativeLiftPass{
@@ -193,11 +193,11 @@ func TestNativeLiftPass(t *testing.T) {
 
 		ctx := Context{
 			Merge: testMerge,
-			VerifyReport: func(v map[string]any) (*manifest.VerifyReport, error) {
+			VerifyReport: func(v map[string]any) (*manifest.VerifyReport, []*unstructured.Unstructured, error) {
 				if v["broken"] == true {
-					return nil, errors.New("render boom")
+					return nil, nil, errors.New("render boom")
 				}
-				return &manifest.VerifyReport{}, nil
+				return &manifest.VerifyReport{}, nil, nil
 			},
 		}
 		ops := LiftOps{
@@ -248,14 +248,14 @@ func TestNativeLiftPass(t *testing.T) {
 		ctx := Context{
 			Targets: targets,
 			Merge:   testMerge,
-			VerifyReport: func(v map[string]any) (*manifest.VerifyReport, error) {
+			VerifyReport: func(v map[string]any) (*manifest.VerifyReport, []*unstructured.Unstructured, error) {
 				if v["mode"] == "partial" {
 					// Mismatch on adopted depKey (not in partial decisions) simulates global conflict.
 					return &manifest.VerifyReport{
 						Mismatches: []manifest.ResourceMismatch{{Key: depKey, Kind: manifest.MismatchMissing}},
-					}, nil
+					}, nil, nil
 				}
-				return &manifest.VerifyReport{}, nil
+				return &manifest.VerifyReport{}, nil, nil
 			},
 		}
 		pass := NativeLiftPass{
@@ -288,6 +288,134 @@ func TestNativeLiftPass(t *testing.T) {
 		}
 		if got.Overlay["mode"] != "full" || len(got.AdoptedKeys) != 0 {
 			t.Fatalf("expected full overlay and cleared adopted keys, got %#v", got)
+		}
+	})
+
+	t.Run("reconciles single workload with strict commit, residual diagnostics, and regression rejection", func(t *testing.T) {
+		t.Parallel()
+
+		renderedDep := makeTestRes("apps/v1", "Deployment", "default", "web", nil)
+		cases := []struct {
+			name        string
+			initial     manifest.ResourceMismatch
+			afterRec    []manifest.ResourceMismatch
+			wantErrPart string
+		}{
+			{
+				name:    "full strict commit before TryNameOverride",
+				initial: manifest.ResourceMismatch{Key: depKey, Kind: manifest.MismatchDiff, Reason: "spec.volumes"},
+			},
+			{
+				name:        "same-key residual diagnostic replaces stale reason",
+				initial:     manifest.ResourceMismatch{Key: depKey, Identity: "apps/v1 default/web Deployment", Kind: manifest.MismatchDiff, Reason: "spec.volumeMounts"},
+				afterRec:    []manifest.ResourceMismatch{{Key: depKey, Identity: "apps/v1 default/web Deployment", Kind: manifest.MismatchDiff, Reason: "spec.replicas"}},
+				wantErrPart: "spec.replicas",
+			},
+			{
+				name:        "regression with new mismatched key is rejected",
+				initial:     manifest.ResourceMismatch{Key: depKey, Identity: "apps/v1 default/web Deployment", Kind: manifest.MismatchDiff, Reason: "original-reason"},
+				afterRec:    []manifest.ResourceMismatch{{Key: svcKey, Identity: "v1 default/web Service", Kind: manifest.MismatchDiff, Reason: "regression"}},
+				wantErrPart: "original-reason",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				nameOverrideCalled := false
+				ctx := Context{
+					Merge: testMerge,
+					VerifyReport: func(v map[string]any) (*manifest.VerifyReport, []*unstructured.Unstructured, error) {
+						if v["reconciled"] == true {
+							return &manifest.VerifyReport{Mismatches: tc.afterRec}, []*unstructured.Unstructured{renderedDep}, nil
+						}
+						return &manifest.VerifyReport{Mismatches: []manifest.ResourceMismatch{tc.initial}}, []*unstructured.Unstructured{renderedDep}, nil
+					},
+				}
+				pass := NativeLiftPass{
+					Strict: true,
+					Ops: LiftOps{
+						Lift: func(LiftRequest) (*LiftResult, error) {
+							return &LiftResult{
+								Overlay:   map[string]any{"dep": true},
+								Decisions: []LiftDecision{{Key: depKey, Section: "deployments", EntryKey: "web"}},
+							}, nil
+						},
+						Reconcile: func(_ map[string]any, _ []LiftDecision, rendered []*unstructured.Unstructured, _ map[string]map[string]bool) (map[string]any, bool) {
+							if len(rendered) != 1 || rendered[0] != renderedDep {
+								t.Fatalf("expected decoded rendered resources, got %#v", rendered)
+							}
+							return map[string]any{"reconciled": true}, true
+						},
+						TryNameOverride: func() (*LiftResult, bool) {
+							nameOverrideCalled = true
+							return nil, false
+						},
+					},
+				}
+
+				got, err := Run(ctx, State{ExtraDeploy: map[manifest.ResourceKey]string{depKey: "deployment-web"}}, pass)
+				if tc.wantErrPart == "" {
+					if err != nil || nameOverrideCalled || got.Overlay["reconciled"] != true {
+						t.Fatalf("expected strict reconcile commit before TryNameOverride: err=%v override=%v overlay=%#v", err, nameOverrideCalled, got.Overlay)
+					}
+					return
+				}
+				if err == nil || !strings.Contains(err.Error(), tc.wantErrPart) {
+					t.Fatalf("expected error containing %q, got %v", tc.wantErrPart, err)
+				}
+			})
+		}
+	})
+
+	t.Run("partial reconciliation keeps repaired workload native and demotes only residual mismatch", func(t *testing.T) {
+		t.Parallel()
+
+		var seenAdopted map[string]map[string]bool
+		ctx := Context{
+			Merge: testMerge,
+			VerifyReport: func(v map[string]any) (*manifest.VerifyReport, []*unstructured.Unstructured, error) {
+				var ms []manifest.ResourceMismatch
+				if v["depDup"] == true && v["reconciled"] != true {
+					ms = append(ms, manifest.ResourceMismatch{Key: depKey, Kind: manifest.MismatchDiff, Reason: "spec.volumes"})
+				}
+				if v["svcBroken"] == true {
+					ms = append(ms, manifest.ResourceMismatch{Key: svcKey, Kind: manifest.MismatchDiff, Reason: "spec.ports"})
+				}
+				return &manifest.VerifyReport{Mismatches: ms}, nil, nil
+			},
+		}
+		pass := NativeLiftPass{
+			Ops: LiftOps{
+				Lift: func(req LiftRequest) (*LiftResult, error) {
+					ov := map[string]any{"depDup": true}
+					decisions := []LiftDecision{{Key: depKey, Section: "deployments", EntryKey: "web"}}
+					if reason, forced := req.ForceExtraDeploy[svcKey]; forced {
+						decisions = append(decisions, LiftDecision{Key: svcKey, Section: "extraDeploy", EntryKey: "service-web", IsFallback: true, Reason: reason})
+					} else {
+						ov["svcBroken"] = true
+						decisions = append(decisions, LiftDecision{Key: svcKey, Section: "services", EntryKey: "web"})
+					}
+					return &LiftResult{Overlay: ov, Decisions: decisions}, nil
+				},
+				Reconcile: func(overlay map[string]any, _ []LiftDecision, _ []*unstructured.Unstructured, adoptedKeys map[string]map[string]bool) (map[string]any, bool) {
+					seenAdopted = adoptedKeys
+					out := deepCopyMap(overlay)
+					out["reconciled"] = true
+					return out, true
+				},
+			},
+		}
+
+		got, err := Run(ctx, State{
+			ExtraDeploy: map[manifest.ResourceKey]string{depKey: "deployment-web", svcKey: "service-web"},
+			AdoptedKeys: map[string]map[string]bool{"deployments": {"adopted": true}},
+		}, pass)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !seenAdopted["deployments"]["adopted"] || len(got.Fallbacks) != 1 || got.Fallbacks[0].Key != svcKey || got.Overlay["reconciled"] != true {
+			t.Fatalf("unexpected partial reconcile state: adopted=%#v fallbacks=%#v overlay=%#v", seenAdopted, got.Fallbacks, got.Overlay)
 		}
 	})
 }

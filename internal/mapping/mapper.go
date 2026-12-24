@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 
@@ -19,10 +21,24 @@ import (
 //go:embed rules
 var embeddedRules embed.FS
 
+type additiveListRule struct {
+	Name                  string   `json:"-"`
+	ManifestField         string   `json:"manifestField"`
+	OverlayField          string   `json:"overlayField"`
+	Target                string   `json:"target"`
+	IncludeInitContainers bool     `json:"includeInitContainers"`
+	InheritedPosition     string   `json:"inheritedPosition"`
+	BaseLocalFields       []string `json:"baseLocalFields"`
+	GeneralFields         []string `json:"generalFields"`
+	GenericFields         []string `json:"genericFields"`
+}
+
 type loadedProgram struct {
-	root     cue.Value
-	packages map[string]cue.Value
-	err      error
+	root                   cue.Value
+	packages               map[string]cue.Value
+	workloadGeneralSection map[string]string
+	additiveListRules      []additiveListRule
+	err                    error
 }
 
 var (
@@ -35,7 +51,6 @@ type MapOptions struct {
 	ReleaseName                        string
 	RenderNamespace                    string
 	Base                               map[string]any
-	BaseAdditive                       map[string]WorkloadAdditive
 	PreservedBaseKeys                  map[string]map[string]bool
 	PreservedSubchartKeys              map[string]map[string]map[string]bool
 	PreservedTopSections               map[string]bool
@@ -114,7 +129,28 @@ func loadRulesPackage() loadedProgram {
 	if !ok {
 		return loadedProgram{err: errors.New("missing root nxs CUE package")}
 	}
-	return loadedProgram{root: root, packages: packages}
+
+	var generalSections map[string]string
+	if err := root.LookupPath(cue.ParsePath("#workloadGeneralSection")).Decode(&generalSections); err != nil {
+		return loadedProgram{err: fmt.Errorf("decode #workloadGeneralSection: %w", err)}
+	}
+	var rawRules map[string]additiveListRule
+	if err := root.LookupPath(cue.ParsePath("#workloadAdditiveLists")).Decode(&rawRules); err != nil {
+		return loadedProgram{err: fmt.Errorf("decode #workloadAdditiveLists: %w", err)}
+	}
+	rules := make([]additiveListRule, 0, len(rawRules))
+	for _, name := range slices.Sorted(maps.Keys(rawRules)) {
+		r := rawRules[name]
+		r.Name = name
+		rules = append(rules, r)
+	}
+
+	return loadedProgram{
+		root:                   root,
+		packages:               packages,
+		workloadGeneralSection: generalSections,
+		additiveListRules:      rules,
+	}
 }
 
 // MapDeployment maps one apps/v1 Deployment into an NXS overlay values map.
@@ -271,7 +307,6 @@ func MapResources(resources []*unstructured.Unstructured, opts MapOptions) (*Map
 	}
 	var fallbacks []fallbackItem
 
-	sectionAdditiveStates := map[string][]additiveMatchState{}
 	hasNativeConfigOrSecretWithoutHook := false
 	hasNativeConfigOrSecret := false
 	hasNativeWorkloadWithoutChecksum := opts.HasExternalWorkloadWithoutChecksum
@@ -294,17 +329,7 @@ func MapResources(resources []*unstructured.Unstructured, opts MapOptions) (*Map
 			continue
 		}
 
-		cueInputObj := p.norm.Object
-		var addState additiveMatchState
-		if p.rule.subchart == "" {
-			if add, hasAdd := opts.BaseAdditive[p.rule.section]; hasAdd {
-				cleaned, st := subtractWorkloadAdditive(p.norm, add)
-				cueInputObj = cleaned.Object
-				addState = st
-			}
-		}
-
-		section, entryKey, entry, mapErr := evaluateResourceRule(loaded, p.rule, ctxMap, cueInputObj, p.norm, effectivePrefix, opts.ReleaseName)
+		section, entryKey, entry, mapErr := evaluateResourceRule(loaded, p.rule, ctxMap, p.norm.Object, p.norm, effectivePrefix, opts.ReleaseName)
 		if mapErr != nil {
 			if opts.Strict {
 				return nil, mapErr
@@ -382,10 +407,6 @@ func MapResources(resources []*unstructured.Unstructured, opts MapOptions) (*Map
 		}
 		mappedKeys[section][entryKey] = true
 
-		if _, hasAdd := opts.BaseAdditive[section]; hasAdd {
-			sectionAdditiveStates[section] = append(sectionAdditiveStates[section], addState)
-		}
-
 		switch section {
 		case "configMaps", "secrets":
 			hasNativeConfigOrSecret = true
@@ -418,13 +439,6 @@ func MapResources(resources []*unstructured.Unstructured, opts MapOptions) (*Map
 	}
 	if hasNativeConfigOrSecret && hasNativeWorkloadWithoutChecksum && !baseHasGenericKey(base, "autoRolloutChecksums") {
 		setGenericField(overlay, "autoRolloutChecksums", false)
-	}
-
-	// Emit <section>General empty overrides when base injects lists absent from all mapped resources of that section.
-	for section, states := range sectionAdditiveStates {
-		if add, ok := opts.BaseAdditive[section]; ok {
-			applyGeneralClearOverrides(overlay, base, section, states, add)
-		}
 	}
 
 	// Keep arbitrary fallback manifests out of the native CUE rules.
@@ -780,6 +794,45 @@ func hasChecksumPodAnnotation(res *unstructured.Unstructured) bool {
 		}
 	}
 	return false
+}
+
+// OwningResourceKeys finds natively mapped resources that may have produced an
+// unexpected side-effect resource (such as NXS's auto-generated headless Service
+// for an enabled StatefulSet).
+func OwningResourceKeys(decisions []ResourceDecision, unexpected manifest.ResourceKey) []manifest.ResourceKey {
+	if unexpected.Kind != "Service" {
+		return nil
+	}
+	var owners []manifest.ResourceKey
+	for _, d := range decisions {
+		if !d.IsFallback && d.Section == "statefulSets" {
+			owners = append(owners, d.Key)
+		}
+	}
+	return owners
+}
+
+func locatePodMetaAndSpec(obj map[string]any, kind string) (map[string]any, map[string]any) {
+	switch kind {
+	case "Pod":
+		meta, _ := obj["metadata"].(map[string]any)
+		spec, _ := obj["spec"].(map[string]any)
+		return meta, spec
+	case "CronJob":
+		spec, _ := obj["spec"].(map[string]any)
+		jt, _ := spec["jobTemplate"].(map[string]any)
+		js, _ := jt["spec"].(map[string]any)
+		tmpl, _ := js["template"].(map[string]any)
+		meta, _ := tmpl["metadata"].(map[string]any)
+		ps, _ := tmpl["spec"].(map[string]any)
+		return meta, ps
+	default:
+		spec, _ := obj["spec"].(map[string]any)
+		tmpl, _ := spec["template"].(map[string]any)
+		meta, _ := tmpl["metadata"].(map[string]any)
+		ps, _ := tmpl["spec"].(map[string]any)
+		return meta, ps
+	}
 }
 
 func mergeOverlay(dst, src map[string]any) {

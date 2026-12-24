@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/riftonix/helmorph/internal/manifest"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
 // LiftDecision describes how a single resource was represented during a lift attempt.
@@ -37,6 +38,7 @@ type LiftResult struct {
 // LiftOps decouples NativeLiftPass from chart-specific mapping and rendering logic.
 type LiftOps struct {
 	Lift                 func(req LiftRequest) (*LiftResult, error)
+	Reconcile            func(overlay map[string]any, decisions []LiftDecision, rendered []*unstructured.Unstructured, adoptedKeys map[string]map[string]bool) (map[string]any, bool)
 	TryNameOverride      func() (*LiftResult, bool)
 	IsolateRenderFailure func(decisions []LiftDecision, forceExtraDeploy map[manifest.ResourceKey]string, combinedErr error) bool
 	OwningKeys           func(decisions []LiftDecision, unexpected manifest.ResourceKey) []manifest.ResourceKey
@@ -134,6 +136,7 @@ func (p NativeLiftPass) runLiftLoop(
 	var result *LiftResult
 	for iter := 0; iter < maxIterations; iter++ {
 		var report *manifest.VerifyReport
+		var rendered []*unstructured.Unstructured
 		var renderErr error
 		var mapErr error
 		result, mapErr = p.Ops.Lift(LiftRequest{
@@ -149,9 +152,25 @@ func (p NativeLiftPass) runLiftLoop(
 			if ctx.Merge != nil {
 				merged = ctx.Merge(ctx.Base, result.Overlay)
 			}
-			report, renderErr = ctx.VerifyReport(merged)
+			report, rendered, renderErr = ctx.VerifyReport(merged)
 			if renderErr == nil && report.OK() {
 				return result, false, nil
+			}
+			if renderErr == nil && !report.OK() && p.Ops.Reconcile != nil {
+				if reconciled, changed := p.Ops.Reconcile(result.Overlay, result.Decisions, rendered, adoptedKeys); changed {
+					recMerged := reconciled
+					if ctx.Merge != nil {
+						recMerged = ctx.Merge(ctx.Base, reconciled)
+					}
+					recReport, _, recErr := ctx.VerifyReport(recMerged)
+					if recErr == nil && recReport.OK() {
+						result.Overlay = reconciled
+						return result, false, nil
+					}
+					if recErr == nil && !recReport.OK() && isMismatchSubset(recReport, report) {
+						report = recReport
+					}
+				}
 			}
 		}
 
@@ -221,4 +240,20 @@ func recordMismatchedFallbacks(
 		}
 	}
 	return added
+}
+
+func isMismatchSubset(candidate, baseline *manifest.VerifyReport) bool {
+	if candidate == nil || baseline == nil {
+		return false
+	}
+	baseKeys := make(map[manifest.ResourceKey]bool, len(baseline.Mismatches))
+	for _, m := range baseline.Mismatches {
+		baseKeys[m.Key] = true
+	}
+	for _, m := range candidate.Mismatches {
+		if !baseKeys[m.Key] {
+			return false
+		}
+	}
+	return true
 }
