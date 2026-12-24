@@ -9,6 +9,7 @@ import (
 	"github.com/riftonix/helmorph/internal/manifest"
 	"github.com/riftonix/helmorph/internal/mapping"
 	"github.com/riftonix/helmorph/internal/ocichart"
+	"github.com/riftonix/helmorph/internal/optimizer"
 	chart "helm.sh/helm/v4/pkg/chart/v2"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/yaml"
@@ -120,7 +121,12 @@ func Convert(ctx context.Context, loader *ocichart.Loader, opts ConvertOptions) 
 	}
 
 	if len(opts.BaseValues) > 0 {
-		overlay = pruneOverlay(loaded, mergedBase, overlay, parsed.Resources, releaseName, renderNamespace)
+		optCtx := newOptimizerContext(loaded, mergedBase, parsed.Resources, releaseName, renderNamespace)
+		optState, err := optimizer.Run(optCtx, optimizer.State{Overlay: overlay}, optimizer.PrunePass{})
+		if err != nil {
+			return nil, err
+		}
+		overlay = optState.Overlay
 		prunedReport, err := renderAndVerifySet(loaded, mergeValueMaps(mergedBase, overlay), parsed.Resources, releaseName, renderNamespace)
 		if err != nil {
 			return nil, err
@@ -143,6 +149,28 @@ func Convert(ctx context.Context, loader *ocichart.Loader, opts ConvertOptions) 
 		return nil, fmt.Errorf("serialize values: %w", err)
 	}
 	return output, nil
+}
+
+func newOptimizerContext(loaded *chart.Chart, mergedBase map[string]any, targets []*unstructured.Unstructured, releaseName, renderNamespace string) optimizer.Context {
+	probeNamespace := renderNamespace
+	if probeNamespace == "" && len(targets) > 0 {
+		probeNamespace = targets[0].GetNamespace()
+	}
+	if probeNamespace == "" {
+		probeNamespace = "default"
+	}
+	return optimizer.Context{
+		Base:  mergedBase,
+		Copy:  deepCopyMap,
+		Merge: mergeValueMaps,
+		Render: func(values map[string]any) ([]byte, error) {
+			return renderMap(loaded, values, releaseName, probeNamespace)
+		},
+		Verify: func(values map[string]any) bool {
+			report, err := renderAndVerifySet(loaded, values, targets, releaseName, renderNamespace)
+			return err == nil && report.OK()
+		},
+	}
 }
 
 // Try once before fallback. A failed guess must leave the original diagnostics

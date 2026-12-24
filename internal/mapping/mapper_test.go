@@ -1182,3 +1182,107 @@ func TestMapResourcesVMServiceScrapeAndOutOfScopeFields(t *testing.T) {
 		}
 	})
 }
+
+func TestBuildExtraDeployBaseline(t *testing.T) {
+	t.Parallel()
+
+	dep := makeDeployment("web", 2, "app", "nginx:1.27.5")
+	dep.SetNamespace("prod")
+	dep.SetUID("live-uid")
+	dep.SetAnnotations(map[string]string{
+		"expr":                            "{{ $labels.app }}",
+		"deployment.kubernetes.io/revision": "7",
+	})
+	crossNS := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata": map[string]any{
+			"name":      "shared",
+			"namespace": "istio-system",
+		},
+		"data": map[string]any{"k": "v"},
+	}}
+	crd := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "monitoring.coreos.com/v1",
+		"kind":       "PodMonitor",
+		"metadata": map[string]any{
+			"name":      "web",
+			"namespace": "prod",
+		},
+		"spec": map[string]any{"selector": map[string]any{}},
+	}}
+
+	base := map[string]any{
+		"deployments": map[string]any{
+			"legacy": map[string]any{"replicas": 1},
+			"off":    map[string]any{"disabled": true},
+		},
+		"envs": map[string]any{"A": "1"},
+		"extraDeploy": map[string]any{
+			"deployment-web": "collision-in-base",
+			"inactive-cond":  "{{- if .Values.enabled }}...{{- end }}",
+		},
+		"nuc-native-gateway": map[string]any{
+			"enabled": true,
+			"httpRoutes": map[string]any{
+				"r1": map[string]any{},
+			},
+		},
+	}
+
+	res, err := BuildExtraDeployBaseline([]*unstructured.Unstructured{dep, crossNS, crd}, BaselineOptions{
+		RenderNamespace: "prod",
+		Base:            base,
+	})
+	if err != nil {
+		t.Fatalf("BuildExtraDeployBaseline failed: %v", err)
+	}
+	if len(res.Decisions) != 3 {
+		t.Fatalf("expected 3 baseline decisions, got %d: %#v", len(res.Decisions), res.Decisions)
+	}
+
+	extra := res.Overlay["extraDeploy"].(map[string]any)
+	// Base extraDeploy entries are all nullified without synthetic probes; colliding input key gets -2 suffix.
+	if val, exists := extra["deployment-web"]; !exists || val != nil {
+		t.Fatalf("expected base extraDeploy.deployment-web to be nullified, got exists=%v val=%#v", exists, val)
+	}
+	if val, exists := extra["inactive-cond"]; !exists || val != nil {
+		t.Fatalf("expected base extraDeploy.inactive-cond to be nullified, got exists=%v val=%#v", exists, val)
+	}
+	depObj, ok := extra["deployment-web-2"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected input deployment under deployment-web-2 to avoid base key collision, got %#v", extra)
+	}
+	depMeta := depObj["metadata"].(map[string]any)
+	if _, hasNS := depMeta["namespace"]; hasNS {
+		t.Fatalf("release-scoped namespace should be stripped: %#v", depMeta)
+	}
+	if _, hasUID := depMeta["uid"]; hasUID {
+		t.Fatalf("runtime uid should be stripped: %#v", depMeta)
+	}
+	if got := depMeta["annotations"].(map[string]any)["expr"]; got != `{{ "{{" }} $labels.app {{ "}}" }}` {
+		t.Fatalf("expected escaped template expression, got %#v", got)
+	}
+
+	crossObj, ok := extra["configmap-shared-istio-system"].(map[string]any)
+	if !ok || crossObj["metadata"].(map[string]any)["namespace"] != "istio-system" {
+		t.Fatalf("expected cross-namespace ConfigMap preserved, got %#v", extra)
+	}
+	if _, ok := extra["podmonitor-web"].(map[string]any); !ok {
+		t.Fatalf("expected PodMonitor in extraDeploy, got %#v", extra)
+	}
+
+	// Base resources and subcharts disabled cleanly.
+	if disabled, found, _ := unstructured.NestedBool(res.Overlay, "deployments", "legacy", "disabled"); !found || !disabled {
+		t.Fatalf("expected deployments.legacy.disabled=true, got %#v", res.Overlay["deployments"])
+	}
+	if _, exists, _ := unstructured.NestedFieldNoCopy(res.Overlay, "deployments", "off"); exists {
+		t.Fatalf("already-disabled deployments.off must not be emitted: %#v", res.Overlay["deployments"])
+	}
+	if val, exists := res.Overlay["envs"]; !exists || val != nil {
+		t.Fatalf("expected envs: null, got exists=%v val=%#v", exists, val)
+	}
+	if enabled, found, _ := unstructured.NestedBool(res.Overlay, "nuc-native-gateway", "enabled"); !found || enabled {
+		t.Fatalf("expected nuc-native-gateway.enabled=false, got %#v", res.Overlay["nuc-native-gateway"])
+	}
+}
