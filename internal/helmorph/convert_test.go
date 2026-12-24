@@ -1050,6 +1050,57 @@ envs:
 			t.Fatalf("expected naming mismatch error, got %v", err)
 		}
 	})
+
+	t.Run("prunes inactive conditional base extraDeploy while retaining active null", func(t *testing.T) {
+		t.Parallel()
+		base := []byte(`defaultImage: nginx
+defaultImageTag: "1.27.5"
+feature:
+  enabled: false
+extraDeploy:
+  active-cm: |
+    apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: active-cm
+      namespace: default
+  inactive-cm: |
+    {{- if .Values.feature.enabled }}
+    apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: inactive-cm
+      namespace: default
+    {{- end }}
+`)
+		valuesYAML, err := Convert(ctx, loader, ConvertOptions{
+			Manifest:    baseline,
+			ReleaseName: testReleaseName,
+			BaseValues:  [][]byte{base},
+		})
+		if err != nil {
+			t.Fatalf("convert failed: %v", err)
+		}
+		values := decodeValues(t, valuesYAML)
+		extraMap, found, err := unstructured.NestedMap(values.Object, "extraDeploy")
+		if err != nil || !found {
+			t.Fatalf("expected extraDeploy in overlay, got:\n%s", valuesYAML)
+		}
+		if val, exists := extraMap["active-cm"]; !exists || val != nil {
+			t.Fatalf("expected active-cm: null to be retained, exists=%v val=%#v", exists, val)
+		}
+		if _, exists := extraMap["inactive-cm"]; exists {
+			t.Fatalf("expected inactive-cm to be pruned by optimizer:\n%s", valuesYAML)
+		}
+		if err := VerifyValues(ctx, loader, VerifyOptions{
+			BaseValues:  [][]byte{base},
+			Values:      valuesYAML,
+			Reference:   baseline,
+			ReleaseName: testReleaseName,
+		}); err != nil {
+			t.Fatalf("verify failed: %v", err)
+		}
+	})
 }
 
 func TestConvertCRPTStyleMultiResourceHelmGetAll(t *testing.T) {

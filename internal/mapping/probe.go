@@ -19,13 +19,6 @@ type BaseProbeSpec struct {
 	Overlay map[string]any
 }
 
-// ExtraDeployProbeSpec describes an isolated overlay that renders only a single
-// base extraDeploy entry to detect whether conditional templates emit resources.
-type ExtraDeployProbeSpec struct {
-	Key     string
-	Overlay map[string]any
-}
-
 var sectionProbeKind = map[string]string{
 	"deployments":  "Deployment",
 	"statefulSets": "StatefulSet",
@@ -81,7 +74,7 @@ func buildWorkloadProbeOverlay(base map[string]any, section string) map[string]a
 	loaded := compiledRules()
 	var disableMap map[string]any
 	if loaded.err == nil {
-		disableMap, _ = evaluateDisableBase(loaded.root, base, map[string]map[string]bool{}, nil, nil)
+		disableMap, _ = evaluateDisableBase(loaded.root, base, map[string]map[string]bool{}, nil)
 	}
 	cueMu.Unlock()
 
@@ -190,56 +183,6 @@ func ExtractWorkloadAdditive(spec BaseProbeSpec, rendered []*unstructured.Unstru
 		}
 	}
 	return add
-}
-
-// BaseExtraDeployKeys returns the sorted list of non-null keys in base.extraDeploy.
-func BaseExtraDeployKeys(base map[string]any) []string {
-	raw, ok := base["extraDeploy"].(map[string]any)
-	if !ok || len(raw) == 0 {
-		return nil
-	}
-	keys := make([]string, 0, len(raw))
-	for k, v := range raw {
-		if v != nil {
-			keys = append(keys, k)
-		}
-	}
-	slices.Sort(keys)
-	return keys
-}
-
-// ExtraDeployProbeSpecs returns per-key isolation overlays for every non-null
-// base.extraDeploy entry so the caller can determine which conditional entries
-// actually render resources.
-func ExtraDeployProbeSpecs(base map[string]any) []ExtraDeployProbeSpec {
-	keys := BaseExtraDeployKeys(base)
-	if len(keys) == 0 {
-		return nil
-	}
-
-	cueMu.Lock()
-	loaded := compiledRules()
-	cueMu.Unlock()
-	if loaded.err != nil {
-		return nil
-	}
-
-	specs := make([]ExtraDeployProbeSpec, 0, len(keys))
-	for _, key := range keys {
-		cueMu.Lock()
-		disableMap, err := evaluateDisableBase(loaded.root, base, map[string]map[string]bool{
-			"extraDeploy": {key: true},
-		}, nil, nil)
-		cueMu.Unlock()
-		if err != nil {
-			continue
-		}
-		specs = append(specs, ExtraDeployProbeSpec{
-			Key:     key,
-			Overlay: disableMap,
-		})
-	}
-	return specs
 }
 
 // OwningResourceKeys finds natively mapped resources that may have produced an

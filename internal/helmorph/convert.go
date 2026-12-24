@@ -198,7 +198,6 @@ func trySelectorNameOverride(loaded *chart.Chart, resources []*unstructured.Unst
 
 func probeBase(loaded *chart.Chart, resources []*unstructured.Unstructured, opts *mapping.MapOptions) {
 	opts.BaseAdditive = probeBaseAdditive(loaded, opts.Base, resources, opts.ReleaseName, opts.RenderNamespace)
-	opts.ActiveBaseExtraDeploy = probeActiveBaseExtraDeploy(loaded, opts.Base, opts.ReleaseName, opts.RenderNamespace)
 }
 
 func probeBaseAdditive(loaded *chart.Chart, mergedBase map[string]any, resources []*unstructured.Unstructured, releaseName, renderNamespace string) map[string]mapping.WorkloadAdditive {
@@ -222,34 +221,6 @@ func probeBaseAdditive(loaded *chart.Chart, mergedBase map[string]any, resources
 		}
 	}
 	return out
-}
-
-func probeActiveBaseExtraDeploy(loaded *chart.Chart, mergedBase map[string]any, releaseName, renderNamespace string) map[string]bool {
-	keys := mapping.BaseExtraDeployKeys(mergedBase)
-	if len(keys) == 0 {
-		return nil
-	}
-	// Fast path: if mergedBase renders zero resources at all, no base extraDeploy entry is active.
-	if baseYAML, err := renderMap(loaded, mergedBase, releaseName, renderNamespace); err == nil {
-		if decoded, err := manifest.Decode(baseYAML); err == nil && len(decoded) == 0 {
-			return map[string]bool{}
-		}
-	}
-
-	active := map[string]bool{}
-	for _, spec := range mapping.ExtraDeployProbeSpecs(mergedBase) {
-		renderedYAML, err := renderMap(loaded, mergeValueMaps(mergedBase, spec.Overlay), releaseName, renderNamespace)
-		if err != nil {
-			// Conservatively treat unrenderable probes as active so disable.cue nullifies them if needed.
-			active[spec.Key] = true
-			continue
-		}
-		decoded, err := manifest.Decode(renderedYAML)
-		if err != nil || len(decoded) > 0 {
-			active[spec.Key] = true
-		}
-	}
-	return active
 }
 
 func recordMismatchedFallbacks(decisions []mapping.ResourceDecision, report *manifest.VerifyReport, forceExtraDeploy map[manifest.ResourceKey]string) bool {
