@@ -9,6 +9,76 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
+// BaselineOptions configures guaranteed-valid extraDeploy baseline construction.
+type BaselineOptions struct {
+	RenderNamespace string
+	Base            map[string]any
+}
+
+// BuildExtraDeployBaseline places every non-nil input resource into extraDeploy
+// and disables all non-null base resources via #DisableBase without synthetic probes.
+func BuildExtraDeployBaseline(resources []*unstructured.Unstructured, opts BaselineOptions) (*MapResult, error) {
+	base := opts.Base
+	if base == nil {
+		base = map[string]any{}
+	}
+
+	cueMu.Lock()
+	defer cueMu.Unlock()
+
+	loaded := compiledRules()
+	if loaded.err != nil {
+		return nil, loaded.err
+	}
+
+	overlay := map[string]any{}
+	mappedKeys := map[string]map[string]bool{}
+	decisions := make([]ResourceDecision, 0, len(resources))
+
+	usedExtraKeys := map[string]bool{}
+	if baseExtra, ok := base["extraDeploy"].(map[string]any); ok {
+		for k := range baseExtra {
+			usedExtraKeys[k] = true
+		}
+	}
+
+	extraEntries := map[string]any{}
+	for _, raw := range resources {
+		if raw == nil {
+			continue
+		}
+		norm := manifest.NormalizeResource(raw, opts.RenderNamespace)
+		key := manifest.KeyOf(norm)
+		eKey := extraDeployKey(raw, opts.RenderNamespace, usedExtraKeys)
+		extraEntries[eKey] = prepareExtraDeploy(raw, opts.RenderNamespace)
+		if mappedKeys["extraDeploy"] == nil {
+			mappedKeys["extraDeploy"] = map[string]bool{}
+		}
+		mappedKeys["extraDeploy"][eKey] = true
+		decisions = append(decisions, ResourceDecision{
+			Key:        key,
+			Identity:   manifest.FormatIdentity(key, opts.RenderNamespace),
+			Section:    "extraDeploy",
+			EntryKey:   eKey,
+			IsFallback: true,
+		})
+	}
+	if len(extraEntries) > 0 {
+		overlay["extraDeploy"] = extraEntries
+	}
+
+	disableMap, err := evaluateDisableBase(loaded.root, base, mappedKeys, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	mergeOverlay(overlay, disableMap)
+
+	return &MapResult{
+		Overlay:   overlay,
+		Decisions: decisions,
+	}, nil
+}
+
 var helmTemplateEscaper = strings.NewReplacer(
 	"{{", `{{ "{{" }}`,
 	"}}", `{{ "}}" }}`,

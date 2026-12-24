@@ -5,8 +5,33 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/riftonix/helmorph/internal/manifest"
+	"github.com/riftonix/helmorph/internal/mapping"
+	"github.com/riftonix/helmorph/internal/optimizer"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
+
+func nestedKeyExists(m map[string]any, path []string) bool {
+	if len(path) == 0 {
+		return false
+	}
+	cur := m
+	for i, part := range path {
+		val, exists := cur[part]
+		if !exists {
+			return false
+		}
+		if i == len(path)-1 {
+			return true
+		}
+		next, ok := val.(map[string]any)
+		if !ok {
+			return false
+		}
+		cur = next
+	}
+	return false
+}
 
 func TestParseValuesYAML(t *testing.T) {
 	t.Parallel()
@@ -202,7 +227,12 @@ func TestPruneOverlay(t *testing.T) {
 			},
 		}
 
-		got := pruneOverlay(loaded, base, overlay, []*unstructured.Unstructured{target}, testReleaseName, "")
+		optCtx := newOptimizerContext(loaded, base, []*unstructured.Unstructured{target}, testReleaseName, "")
+		res, err := optimizer.Run(optCtx, optimizer.State{Overlay: overlay}, optimizer.PrunePass{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := res.Overlay
 		want := map[string]any{
 			"deployments": map[string]any{
 				"web": map[string]any{
@@ -232,7 +262,12 @@ func TestPruneOverlay(t *testing.T) {
 			},
 		}
 
-		got := pruneOverlay(loaded, base, overlay, []*unstructured.Unstructured{target}, testReleaseName, "")
+		optCtx := newOptimizerContext(loaded, base, []*unstructured.Unstructured{target}, testReleaseName, "")
+		res, err := optimizer.Run(optCtx, optimizer.State{Overlay: overlay}, optimizer.PrunePass{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := res.Overlay
 		if len(got) != 0 {
 			t.Fatalf("expected empty overlay, got %#v", got)
 		}
@@ -264,9 +299,182 @@ func TestPruneOverlay(t *testing.T) {
 			},
 		}
 
-		got := pruneOverlay(loaded, base, overlay, []*unstructured.Unstructured{target}, testReleaseName, "")
+		optCtx := newOptimizerContext(loaded, base, []*unstructured.Unstructured{target}, testReleaseName, "")
+		res, err := optimizer.Run(optCtx, optimizer.State{Overlay: overlay}, optimizer.PrunePass{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := res.Overlay
 		if !reflect.DeepEqual(got, overlay) {
 			t.Fatalf("expected unsatisfied fields and disablement to be preserved:\ngot:  %#v\nwant: %#v", got, overlay)
+		}
+	})
+}
+
+func TestBuildExtraDeployBaselineInvariant(t *testing.T) {
+	t.Parallel()
+
+	loaded := loadTestChart(t)
+
+	rawManifests := []byte(`apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prototype-web
+  namespace: prod
+  uid: live-uid-123
+  annotations:
+    alert-expr: "{{ $labels.app }}"
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: app
+          image: nginx:1.27.5
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: prototype-web
+  namespace: prod
+spec:
+  podMetricsEndpoints:
+    - path: /metrics
+      port: http
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cross-ns-cfg
+  namespace: istio-system
+data:
+  key: val
+`)
+	targets, err := manifest.Decode(rawManifests)
+	if err != nil {
+		t.Fatalf("decode targets: %v", err)
+	}
+
+	t.Run("plain baseline verifies without base values", func(t *testing.T) {
+		t.Parallel()
+
+		baseline, err := mapping.BuildExtraDeployBaseline(targets, mapping.BaselineOptions{
+			RenderNamespace: "prod",
+		})
+		if err != nil {
+			t.Fatalf("BuildExtraDeployBaseline failed: %v", err)
+		}
+		report, err := renderAndVerifySet(loaded, baseline.Overlay, targets, testReleaseName, "prod")
+		if err != nil {
+			t.Fatalf("render baseline failed: %v", err)
+		}
+		if !report.OK() {
+			t.Fatalf("baseline render mismatch: %v", report.Err())
+		}
+	})
+
+	t.Run("baseline with complex base values verifies and PrunePass removes inactive base extraDeploy null", func(t *testing.T) {
+		t.Parallel()
+
+		baseYAML := []byte(`releasePrefix: "-"
+paasTracing:
+  enabled: false
+deployments:
+  legacy:
+    replicas: 1
+    containers:
+      app:
+        image: nginx
+        imageTag: "1.27.5"
+services:
+  legacy:
+    ports:
+      - port: 80
+        targetPort: 8080
+envs:
+  APP_ENV: prod
+extraDeploy:
+  active-cm: |
+    apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: active-from-base
+      namespace: {{ .Release.Namespace | quote }}
+    data:
+      k: v
+  crpt-paas-tracing: |
+    {{- if .Values.paasTracing.enabled }}
+    apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: tracing
+      namespace: {{ .Release.Namespace | quote }}
+    data:
+      OTEL_ENABLED: "true"
+    {{- end }}
+nuc-native-gateway:
+  enabled: true
+  httpRoutes:
+    base-route:
+      spec:
+        hostnames:
+          - base.example.com
+nuc-victoria-metrics:
+  enabled: true
+  vmServiceScrapes:
+    base-scrape:
+      name: base-scrape
+      spec:
+        endpoints:
+          - port: http
+`)
+		mergedBase, err := parseValuesYAML(baseYAML)
+		if err != nil {
+			t.Fatalf("parse base: %v", err)
+		}
+
+		baseline, err := mapping.BuildExtraDeployBaseline(targets, mapping.BaselineOptions{
+			RenderNamespace: "prod",
+			Base:            mergedBase,
+		})
+		if err != nil {
+			t.Fatalf("BuildExtraDeployBaseline failed: %v", err)
+		}
+
+		report, err := renderAndVerifySet(loaded, mergeValueMaps(mergedBase, baseline.Overlay), targets, testReleaseName, "prod")
+		if err != nil {
+			t.Fatalf("render baseline with base failed: %v", err)
+		}
+		if !report.OK() {
+			t.Fatalf("baseline with base mismatch: %v", report.Err())
+		}
+
+		optCtx := newOptimizerContext(loaded, mergedBase, targets, testReleaseName, "prod")
+		pruned, err := optimizer.Run(optCtx, optimizer.State{Overlay: baseline.Overlay}, optimizer.PrunePass{})
+		if err != nil {
+			t.Fatalf("PrunePass on baseline failed: %v", err)
+		}
+
+		extra := pruned.Overlay["extraDeploy"].(map[string]any)
+		if _, hasInactive := extra["crpt-paas-tracing"]; hasInactive {
+			t.Fatalf("PrunePass must remove unnecessary null for inactive base extraDeploy entry: %#v", extra)
+		}
+		if val, hasActive := extra["active-cm"]; !hasActive || val != nil {
+			t.Fatalf("PrunePass must preserve required null for active base extraDeploy entry: exists=%v val=%#v", hasActive, val)
+		}
+
+		prunedReport, err := renderAndVerifySet(loaded, mergeValueMaps(mergedBase, pruned.Overlay), targets, testReleaseName, "prod")
+		if err != nil {
+			t.Fatalf("render pruned baseline failed: %v", err)
+		}
+		if !prunedReport.OK() {
+			t.Fatalf("pruned baseline mismatch: %v", prunedReport.Err())
 		}
 	})
 }
