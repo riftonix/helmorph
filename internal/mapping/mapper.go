@@ -456,14 +456,9 @@ func MapResources(resources []*unstructured.Unstructured, opts MapOptions) (*Map
 	}
 
 	// Compute disablements for extraneous base resources via CUE #DisableBase.
-	disableMap, err := evaluateDisableBase(loaded.root, base, mappedKeys, mappedSubchartKeys)
+	disableMap, err := evaluateDisableBase(loaded.root, base, mappedKeys, mappedSubchartKeys, opts.PreservedTopSections)
 	if err != nil {
 		return nil, err
-	}
-	for sec, preserved := range opts.PreservedTopSections {
-		if preserved {
-			delete(disableMap, sec)
-		}
 	}
 	mergeOverlay(overlay, disableMap)
 
@@ -623,14 +618,19 @@ func evaluateDisableBase(
 	base map[string]any,
 	mappedKeys map[string]map[string]bool,
 	mappedSubchartKeys map[string]map[string]map[string]bool,
+	preservedTopSections map[string]bool,
 ) (map[string]any, error) {
 	if mappedSubchartKeys == nil {
 		mappedSubchartKeys = map[string]map[string]map[string]bool{}
+	}
+	if preservedTopSections == nil {
+		preservedTopSections = map[string]bool{}
 	}
 	inst := root.LookupPath(cue.ParsePath("#DisableBase"))
 	inst = fillData(inst, "base", base)
 	inst = fillData(inst, "mappedKeys", mappedKeys)
 	inst = fillData(inst, "mappedSubchartKeys", mappedSubchartKeys)
+	inst = fillData(inst, "preservedTopSections", preservedTopSections)
 
 	outVal := inst.LookupPath(cue.ParsePath("output"))
 	if err := outVal.Validate(cue.Concrete(true)); err != nil {

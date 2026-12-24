@@ -80,7 +80,9 @@ func Convert(ctx context.Context, loader *ocichart.Loader, opts ConvertOptions) 
 		adoptedState, optErr := optimizer.Run(optCtx, optimizer.State{
 			Overlay:     baseline.Overlay,
 			ExtraDeploy: extraMap,
-		}, optimizer.AdoptBasePass{})
+		}, optimizer.AdoptBasePass{
+			Candidates: buildNXSAdoptCandidates,
+		})
 		if optErr != nil {
 			return nil, optErr
 		}
@@ -251,6 +253,34 @@ func runMappingLoop(
 		}
 	}
 	return result, nil
+}
+
+func buildNXSAdoptCandidates(req optimizer.AdoptRequest) ([]optimizer.AdoptCandidate, error) {
+	cands, err := mapping.BuildAdoptCandidates(mapping.AdoptCandidatesOptions{
+		Base:                req.Base,
+		CurrentOverlay:      req.CurrentOverlay,
+		TargetKind:          req.TargetKey.Kind,
+		TargetName:          req.TargetKey.Name,
+		RemoveExtraKey:      req.RemoveExtraKey,
+		AdoptedKeys:         req.AdoptedKeys,
+		AdoptedSubchartKeys: req.AdoptedSubchartKeys,
+		AdoptedTopSections:  req.AdoptedTopSections,
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]optimizer.AdoptCandidate, len(cands))
+	for i, c := range cands {
+		out[i] = optimizer.AdoptCandidate{
+			Overlay:    c.Overlay,
+			Section:    c.Section,
+			Subchart:   c.Subchart,
+			Collection: c.Collection,
+			Key:        c.Key,
+			TopSection: c.TopSection,
+		}
+	}
+	return out, nil
 }
 
 func newOptimizerContext(loaded *chart.Chart, mergedBase map[string]any, targets []*unstructured.Unstructured, releaseName, renderNamespace string) optimizer.Context {

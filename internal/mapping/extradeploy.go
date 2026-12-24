@@ -67,7 +67,7 @@ func BuildExtraDeployBaseline(resources []*unstructured.Unstructured, opts Basel
 		overlay["extraDeploy"] = extraEntries
 	}
 
-	disableMap, err := evaluateDisableBase(loaded.root, base, mappedKeys, nil)
+	disableMap, err := evaluateDisableBase(loaded.root, base, mappedKeys, nil, nil)
 	if err != nil {
 		return nil, err
 	}
