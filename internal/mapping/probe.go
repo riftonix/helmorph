@@ -74,7 +74,7 @@ func buildWorkloadProbeOverlay(base map[string]any, section string) map[string]a
 	loaded := compiledRules()
 	var disableMap map[string]any
 	if loaded.err == nil {
-		disableMap, _ = evaluateDisableBase(loaded.root, base, map[string]map[string]bool{}, nil)
+		disableMap, _ = evaluateDisableBase(loaded.root, base, map[string]map[string]bool{}, nil, nil)
 	}
 	cueMu.Unlock()
 

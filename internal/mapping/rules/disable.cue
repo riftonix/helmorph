@@ -75,6 +75,8 @@ import "list"
 	mappedKeys: [string]: [string]: bool
 	// mappedSubchartKeys maps subchart -> collection -> resourceKey -> true for subchart resources.
 	mappedSubchartKeys: [string]: [string]: [string]: bool
+	// preservedTopSections suppresses top-level nullification for sections adopted from base.
+	preservedTopSections: [string]: bool
 
 	output: {
 		for section, entries in base if list.Contains(#disableableSections, section) && entries != null {
@@ -89,7 +91,10 @@ import "list"
 				}
 			}
 			if (entries & string) != _|_ && entries != "" {
-				"\(section)": null
+				let _isPreservedTop = [for mk, mv in preservedTopSections if mk == section && mv == true {true}, false][0]
+				if !_isPreservedTop {
+					"\(section)": null
+				}
 			}
 		}
 
@@ -114,11 +119,14 @@ import "list"
 		}
 
 		for section, entries in base if list.Contains(#nullableTopSections, section) && entries != null {
-			if (entries & string) != _|_ && entries != "" {
-				"\(section)": null
-			}
-			if (entries & {...}) != _|_ && len(entries) > 0 {
-				"\(section)": null
+			let _isPreservedTop = [for mk, mv in preservedTopSections if mk == section && mv == true {true}, false][0]
+			if !_isPreservedTop {
+				if (entries & string) != _|_ && entries != "" {
+					"\(section)": null
+				}
+				if (entries & {...}) != _|_ && len(entries) > 0 {
+					"\(section)": null
+				}
 			}
 		}
 

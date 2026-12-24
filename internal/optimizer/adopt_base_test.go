@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"errors"
 	"reflect"
 	"testing"
 
@@ -26,14 +27,15 @@ func makeTestRes(apiVersion, kind, ns, name string, extra map[string]any) *unstr
 func TestAdoptBasePass(t *testing.T) {
 	t.Parallel()
 
-	t.Run("whole base fast path returns empty overlay without RenderResources", func(t *testing.T) {
+	t.Run("whole base fast path returns empty overlay without RenderResources or Candidates", func(t *testing.T) {
 		t.Parallel()
 		dep := makeTestRes("apps/v1", "Deployment", "default", "prototype-web", map[string]any{"replicas": int64(2)})
 		key := manifest.KeyOf(dep)
 
 		renderResourcesCalled := false
+		candidatesCalled := false
 		ctx := Context{
-			Base:    map[string]any{"deployments": map[string]any{"web": map[string]any{"replicas": int64(2)}}},
+			Base:    map[string]any{"res": "web"},
 			Targets: map[manifest.ResourceKey]*unstructured.Unstructured{key: dep},
 			Copy:    deepCopyMap,
 			Merge:   testMerge,
@@ -42,291 +44,153 @@ func TestAdoptBasePass(t *testing.T) {
 				return nil, nil
 			},
 			Verify: func(values map[string]any) bool {
-				return reflect.DeepEqual(values, map[string]any{"deployments": map[string]any{"web": map[string]any{"replicas": int64(2)}}})
+				return reflect.DeepEqual(values, map[string]any{"res": "web"})
 			},
 		}
 
 		initial := State{
 			Overlay: map[string]any{
-				"deployments": map[string]any{"web": map[string]any{"disabled": true}},
-				"extraDeploy": map[string]any{"deployment-prototype-web": dep.Object},
+				"disabled":    true,
+				"extraDeploy": map[string]any{"dep": dep.Object},
 			},
-			ExtraDeploy: map[manifest.ResourceKey]string{key: "deployment-prototype-web"},
+			ExtraDeploy: map[manifest.ResourceKey]string{key: "dep"},
 		}
-		got, err := Run(ctx, initial, AdoptBasePass{})
+		got, err := Run(ctx, initial, AdoptBasePass{
+			Candidates: func(AdoptRequest) ([]AdoptCandidate, error) {
+				candidatesCalled = true
+				return nil, nil
+			},
+		})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if renderResourcesCalled {
-			t.Fatal("fast path must not call RenderResources")
+		if renderResourcesCalled || candidatesCalled {
+			t.Fatalf("fast path must not call RenderResources (%v) or Candidates (%v)", renderResourcesCalled, candidatesCalled)
 		}
 		if len(got.Overlay) != 0 || len(got.ExtraDeploy) != 0 {
 			t.Fatalf("expected empty overlay and ExtraDeploy, got overlay=%#v extra=%#v", got.Overlay, got.ExtraDeploy)
 		}
 	})
 
-	t.Run("partial adoption adopts matching Deployment, extraDeploy CRD, and envs while leaving unmatched Service", func(t *testing.T) {
+	t.Run("commits first verified candidate per matching resource and records section, subchart, and top adoptions", func(t *testing.T) {
 		t.Parallel()
 
-		depWeb := makeTestRes("apps/v1", "Deployment", "default", "prototype-web", map[string]any{"replicas": int64(2)})
-		depOld := makeTestRes("apps/v1", "Deployment", "default", "prototype-old", map[string]any{"replicas": int64(1)})
-		crd := makeTestRes("monitoring.coreos.com/v1", "PodMonitor", "default", "prototype-web", nil)
-		envCM := makeTestRes("v1", "ConfigMap", "default", "prototype-envs", map[string]any{"data": map[string]any{"A": "1"}})
-		svcNew := makeTestRes("v1", "Service", "default", "prototype-web", nil)
+		resA := makeTestRes("v1", "ConfigMap", "default", "a", nil)
+		resB := makeTestRes("apps/v1", "Deployment", "default", "b", nil)
+		resC := makeTestRes("example.io/v1", "Route", "default", "c", nil)
+		resUnmatched := makeTestRes("v1", "Service", "default", "d", nil)
 
-		targets := []*unstructured.Unstructured{depWeb, crd, envCM, svcNew}
-		targetMap := map[manifest.ResourceKey]*unstructured.Unstructured{}
-		for _, r := range targets {
-			targetMap[manifest.KeyOf(r)] = r
+		targets := map[manifest.ResourceKey]*unstructured.Unstructured{
+			manifest.KeyOf(resA):         resA,
+			manifest.KeyOf(resB):         resB,
+			manifest.KeyOf(resC):         resC,
+			manifest.KeyOf(resUnmatched): resUnmatched,
 		}
 
-		renderSimulated := func(values map[string]any) ([]*unstructured.Unstructured, error) {
-			var out []*unstructured.Unstructured
-			if deps, ok := values["deployments"].(map[string]any); ok {
-				if e, ok := deps["web"].(map[string]any); ok && !isDisabledEntry(e) {
-					out = append(out, depWeb)
-				}
-				if e, ok := deps["old"].(map[string]any); ok && !isDisabledEntry(e) {
-					out = append(out, depOld)
-				}
-			}
-			if envs, exists := values["envs"]; exists && envs != nil {
-				out = append(out, envCM)
-			}
-			if extra, ok := values["extraDeploy"].(map[string]any); ok {
-				for _, v := range extra {
-					if v == nil {
-						continue
-					}
-					if m, ok := v.(map[string]any); ok {
-						out = append(out, &unstructured.Unstructured{Object: m})
-					} else if s, ok := v.(string); ok && s == "base-crd" {
-						out = append(out, crd)
-					}
-				}
-			}
-			return out, nil
-		}
-
-		base := map[string]any{
-			"deployments": map[string]any{
-				"web": map[string]any{"replicas": int64(2)},
-				"old": map[string]any{"replicas": int64(1)},
+		ctx := Context{
+			Base:    map[string]any{"base": true},
+			Targets: targets,
+			Copy:    deepCopyMap,
+			Merge:   testMerge,
+			RenderResources: func(map[string]any) ([]*unstructured.Unstructured, error) {
+				return []*unstructured.Unstructured{resA, resB, resC}, nil
 			},
-			"envs": map[string]any{"A": "1"},
-			"extraDeploy": map[string]any{
-				"base-pm": "base-crd",
+			Verify: func(values map[string]any) bool {
+				return values["valid"] == true
 			},
 		}
 
 		initial := State{
-			Overlay: map[string]any{
-				"deployments": map[string]any{
-					"web": map[string]any{"disabled": true},
-					"old": map[string]any{"disabled": true},
-				},
-				"envs": nil,
-				"extraDeploy": map[string]any{
-					"base-pm":                  nil,
-					"deployment-prototype-web": depWeb.Object,
-					"podmonitor-prototype-web": crd.Object,
-					"configmap-prototype-envs": envCM.Object,
-					"service-prototype-web":    svcNew.Object,
-				},
-			},
+			Overlay: map[string]any{"valid": true},
 			ExtraDeploy: map[manifest.ResourceKey]string{
-				manifest.KeyOf(depWeb): "deployment-prototype-web",
-				manifest.KeyOf(crd):    "podmonitor-prototype-web",
-				manifest.KeyOf(envCM):  "configmap-prototype-envs",
-				manifest.KeyOf(svcNew): "service-prototype-web",
+				manifest.KeyOf(resA):         "a",
+				manifest.KeyOf(resB):         "b",
+				manifest.KeyOf(resC):         "c",
+				manifest.KeyOf(resUnmatched): "d",
 			},
 		}
 
-		ctx := Context{
-			Base:            base,
-			Targets:         targetMap,
-			Copy:            deepCopyMap,
-			Merge:           testMerge,
-			RenderResources: renderSimulated,
-			Verify: func(values map[string]any) bool {
-				rendered, err := renderSimulated(values)
-				if err != nil {
-					return false
+		pass := AdoptBasePass{
+			Candidates: func(req AdoptRequest) ([]AdoptCandidate, error) {
+				switch req.TargetKey.Name {
+				case "a":
+					return []AdoptCandidate{
+						{Overlay: map[string]any{"valid": false}, TopSection: "wrong"},
+						{Overlay: map[string]any{"valid": true, "step": "a"}, TopSection: "topA"},
+					}, nil
+				case "b":
+					return []AdoptCandidate{
+						{Overlay: map[string]any{"valid": true, "step": "b"}, Section: "secB", Key: "keyB"},
+					}, nil
+				case "c":
+					return []AdoptCandidate{
+						{Overlay: map[string]any{"valid": true, "step": "c"}, Subchart: "subC", Collection: "colC", Key: "keyC"},
+					}, nil
+				default:
+					return nil, errors.New("unexpected candidate request for unmatched resource")
 				}
-				return manifest.VerifySet(targets, rendered, "default").OK()
 			},
 		}
 
-		got, err := Run(ctx, initial, AdoptBasePass{})
+		got, err := Run(ctx, initial, pass)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-
-		if len(got.ExtraDeploy) != 1 || got.ExtraDeploy[manifest.KeyOf(svcNew)] != "service-prototype-web" {
-			t.Fatalf("expected only svcNew remaining in ExtraDeploy, got %#v", got.ExtraDeploy)
+		if len(got.ExtraDeploy) != 1 || got.ExtraDeploy[manifest.KeyOf(resUnmatched)] != "d" {
+			t.Fatalf("expected only unmatched resource remaining, got %#v", got.ExtraDeploy)
 		}
-		if !got.AdoptedKeys["deployments"]["web"] || !got.AdoptedKeys["extraDeploy"]["base-pm"] || !got.AdoptedTopSections["envs"] {
-			t.Fatalf("unexpected adoption records: keys=%#v top=%#v", got.AdoptedKeys, got.AdoptedTopSections)
+		if !got.AdoptedTopSections["topA"] || !got.AdoptedKeys["secB"]["keyB"] || !got.AdoptedSubchartKeys["subC"]["colC"]["keyC"] {
+			t.Fatalf("unexpected adoption records: keys=%#v sub=%#v top=%#v", got.AdoptedKeys, got.AdoptedSubchartKeys, got.AdoptedTopSections)
 		}
-		wantOverlay := map[string]any{
-			"deployments": map[string]any{
-				"old": map[string]any{"disabled": true},
-			},
-			"extraDeploy": map[string]any{
-				"service-prototype-web": svcNew.Object,
-			},
-		}
-		if !reflect.DeepEqual(got.Overlay, wantOverlay) {
-			t.Fatalf("overlay mismatch:\ngot:  %#v\nwant: %#v", got.Overlay, wantOverlay)
+		// Sorted by APIVersion: apps/v1 (b) < example.io/v1 (c) < v1 (a), so "a" is committed last.
+		if got.Overlay["step"] != "a" {
+			t.Fatalf("expected last committed candidate overlay (step a), got %#v", got.Overlay)
 		}
 	})
 
-	t.Run("subchart adoption expands enabled false into per-entry nulls for extraneous routes", func(t *testing.T) {
+	t.Run("rolls back when no candidate verifies and propagates candidate generator errors", func(t *testing.T) {
 		t.Parallel()
 
-		routeA := makeTestRes("gateway.networking.k8s.io/v1", "HTTPRoute", "prod", "route-a", nil)
-		routeB := makeTestRes("gateway.networking.k8s.io/v1", "HTTPRoute", "prod", "route-b", nil)
-		targets := []*unstructured.Unstructured{routeA}
+		res := makeTestRes("apps/v1", "StatefulSet", "default", "db", nil)
+		key := manifest.KeyOf(res)
 
-		renderSimulated := func(values map[string]any) ([]*unstructured.Unstructured, error) {
-			var out []*unstructured.Unstructured
-			if gw, ok := values["nuc-native-gateway"].(map[string]any); ok {
-				if enabled, ok := gw["enabled"].(bool); ok && enabled {
-					if routes, ok := gw["httpRoutes"].(map[string]any); ok {
-						if routes["route-a"] != nil {
-							out = append(out, routeA)
-						}
-						if routes["route-b"] != nil {
-							out = append(out, routeB)
-						}
-					}
-				}
-			}
-			if extra, ok := values["extraDeploy"].(map[string]any); ok {
-				for _, v := range extra {
-					if m, ok := v.(map[string]any); ok {
-						out = append(out, &unstructured.Unstructured{Object: m})
-					}
-				}
-			}
-			return out, nil
-		}
-
-		base := map[string]any{
-			"nuc-native-gateway": map[string]any{
-				"enabled": true,
-				"httpRoutes": map[string]any{
-					"__helm_docs_example__": map[string]any{},
-					"route-a":               map[string]any{},
-					"route-b":               map[string]any{},
-				},
+		ctx := Context{
+			Base:    map[string]any{"base": true},
+			Targets: map[manifest.ResourceKey]*unstructured.Unstructured{key: res},
+			Copy:    deepCopyMap,
+			Merge:   testMerge,
+			RenderResources: func(map[string]any) ([]*unstructured.Unstructured, error) {
+				return []*unstructured.Unstructured{res}, nil
+			},
+			Verify: func(values map[string]any) bool {
+				return false
 			},
 		}
 		initial := State{
-			Overlay: map[string]any{
-				"nuc-native-gateway": map[string]any{"enabled": false},
-				"extraDeploy":        map[string]any{"httproute-route-a": routeA.Object},
-			},
-			ExtraDeploy: map[manifest.ResourceKey]string{
-				manifest.KeyOf(routeA): "httproute-route-a",
-			},
+			Overlay:     map[string]any{"keep": "baseline"},
+			ExtraDeploy: map[manifest.ResourceKey]string{key: "sts-db"},
 		}
 
-		ctx := Context{
-			Base:            base,
-			Targets:         map[manifest.ResourceKey]*unstructured.Unstructured{manifest.KeyOf(routeA): routeA},
-			Copy:            deepCopyMap,
-			Merge:           testMerge,
-			RenderResources: renderSimulated,
-			Verify: func(values map[string]any) bool {
-				rendered, err := renderSimulated(values)
-				if err != nil {
-					return false
-				}
-				return manifest.VerifySet(targets, rendered, "prod").OK()
+		got, err := Run(ctx, initial, AdoptBasePass{
+			Candidates: func(AdoptRequest) ([]AdoptCandidate, error) {
+				return []AdoptCandidate{
+					{Overlay: map[string]any{"keep": "rejected"}, Section: "s", Key: "db"},
+				}, nil
 			},
-		}
-
-		got, err := Run(ctx, initial, AdoptBasePass{})
+		})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if len(got.ExtraDeploy) != 0 {
-			t.Fatalf("expected all targets adopted, remaining: %#v", got.ExtraDeploy)
+		if len(got.ExtraDeploy) != 1 || got.Overlay["keep"] != "baseline" {
+			t.Fatalf("expected clean rollback, got overlay=%#v extra=%#v", got.Overlay, got.ExtraDeploy)
 		}
-		if !got.AdoptedSubchartKeys["nuc-native-gateway"]["httpRoutes"]["route-a"] {
-			t.Fatalf("expected adopted subchart key recorded: %#v", got.AdoptedSubchartKeys)
-		}
-		wantOverlay := map[string]any{
-			"nuc-native-gateway": map[string]any{
-				"httpRoutes": map[string]any{
-					"route-b": nil,
-				},
+
+		if _, err := Run(ctx, initial, AdoptBasePass{
+			Candidates: func(AdoptRequest) ([]AdoptCandidate, error) {
+				return nil, errors.New("cue boom")
 			},
-		}
-		if !reflect.DeepEqual(got.Overlay, wantOverlay) {
-			t.Fatalf("overlay mismatch:\ngot:  %#v\nwant: %#v", got.Overlay, wantOverlay)
-		}
-	})
-
-	t.Run("rolls back adoption when un-disabling produces extra unwanted resource", func(t *testing.T) {
-		t.Parallel()
-
-		sts := makeTestRes("apps/v1", "StatefulSet", "default", "prototype-db", nil)
-		headless := makeTestRes("v1", "Service", "default", "prototype-db", nil)
-		targets := []*unstructured.Unstructured{sts}
-
-		renderSimulated := func(values map[string]any) ([]*unstructured.Unstructured, error) {
-			var out []*unstructured.Unstructured
-			if m, ok := values["statefulSets"].(map[string]any); ok {
-				if e, ok := m["db"].(map[string]any); ok && !isDisabledEntry(e) {
-					// Enabling base StatefulSet also synthesizes an unwanted headless Service.
-					out = append(out, sts, headless)
-				}
-			}
-			if extra, ok := values["extraDeploy"].(map[string]any); ok {
-				for _, v := range extra {
-					if m, ok := v.(map[string]any); ok {
-						out = append(out, &unstructured.Unstructured{Object: m})
-					}
-				}
-			}
-			return out, nil
-		}
-
-		base := map[string]any{
-			"statefulSets": map[string]any{"db": map[string]any{"replicas": int64(1)}},
-		}
-		initial := State{
-			Overlay: map[string]any{
-				"statefulSets": map[string]any{"db": map[string]any{"disabled": true}},
-				"extraDeploy":  map[string]any{"statefulset-prototype-db": sts.Object},
-			},
-			ExtraDeploy: map[manifest.ResourceKey]string{
-				manifest.KeyOf(sts): "statefulset-prototype-db",
-			},
-		}
-		ctx := Context{
-			Base:            base,
-			Targets:         map[manifest.ResourceKey]*unstructured.Unstructured{manifest.KeyOf(sts): sts},
-			Copy:            deepCopyMap,
-			Merge:           testMerge,
-			RenderResources: renderSimulated,
-			Verify: func(values map[string]any) bool {
-				rendered, err := renderSimulated(values)
-				if err != nil {
-					return false
-				}
-				return manifest.VerifySet(targets, rendered, "default").OK()
-			},
-		}
-
-		got, err := Run(ctx, initial, AdoptBasePass{})
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if len(got.ExtraDeploy) != 1 || !reflect.DeepEqual(got.Overlay, initial.Overlay) {
-			t.Fatalf("expected failed adoption to roll back cleanly, got overlay=%#v extra=%#v", got.Overlay, got.ExtraDeploy)
+		}); err == nil {
+			t.Fatal("expected candidate generator error to propagate")
 		}
 	})
 }

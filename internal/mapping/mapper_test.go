@@ -1368,3 +1368,90 @@ func TestMapResourcesPreservedBaseKeysAndExternalWorkloadChecksum(t *testing.T) 
 		t.Fatalf("expected generic.autoRolloutChecksums=false for external adopted workload, got found=%v val=%v", found, autoChecksum)
 	}
 }
+
+func TestBuildAdoptCandidatesFromCUE(t *testing.T) {
+	t.Parallel()
+
+	base := map[string]any{
+		"deployments": map[string]any{
+			"web": map[string]any{"replicas": 2},
+			"old": map[string]any{"replicas": 1},
+			"off": map[string]any{"disabled": true},
+		},
+		"envs": map[string]any{"A": "1"},
+		"extraDeploy": map[string]any{
+			"base-pm": "manifest",
+		},
+		"nuc-native-gateway": map[string]any{
+			"enabled": true,
+			"httpRoutes": map[string]any{
+				"__helm_docs_example__": map[string]any{},
+				"route-a":               map[string]any{},
+				"route-b":               map[string]any{},
+			},
+		},
+	}
+
+	currentOverlay := map[string]any{
+		"extraDeploy": map[string]any{
+			"base-pm":                  nil,
+			"deployment-prototype-web": map[string]any{"kind": "Deployment"},
+			"httproute-route-a":        map[string]any{"kind": "HTTPRoute"},
+		},
+	}
+
+	cands, err := BuildAdoptCandidates(AdoptCandidatesOptions{
+		Base:           base,
+		CurrentOverlay: currentOverlay,
+		TargetKind:     "Deployment",
+		TargetName:     "prototype-web",
+		RemoveExtraKey: "deployment-prototype-web",
+	})
+	if err != nil {
+		t.Fatalf("BuildAdoptCandidates(Deployment) failed: %v", err)
+	}
+	if len(cands) != 3 {
+		t.Fatalf("expected 3 Deployment candidates (web, old, extraDeploy.base-pm), got %d: %#v", len(cands), cands)
+	}
+	// Name-matching deployments.web should be prioritized first.
+	if cands[0].Section != "deployments" || cands[0].Key != "web" {
+		t.Fatalf("expected deployments.web prioritized first, got %#v", cands[0])
+	}
+	if _, hasWeb, _ := unstructured.NestedFieldNoCopy(cands[0].Overlay, "deployments", "web"); hasWeb {
+		t.Fatalf("candidate overlay must not disable adopted deployments.web: %#v", cands[0].Overlay)
+	}
+	if disabled, found, _ := unstructured.NestedBool(cands[0].Overlay, "deployments", "old", "disabled"); !found || !disabled {
+		t.Fatalf("candidate overlay must keep deployments.old disabled: %#v", cands[0].Overlay)
+	}
+
+	subCands, err := BuildAdoptCandidates(AdoptCandidatesOptions{
+		Base:           base,
+		CurrentOverlay: currentOverlay,
+		TargetKind:     "HTTPRoute",
+		TargetName:     "route-a",
+		RemoveExtraKey: "httproute-route-a",
+	})
+	if err != nil {
+		t.Fatalf("BuildAdoptCandidates(HTTPRoute) failed: %v", err)
+	}
+	if len(subCands) != 3 {
+		t.Fatalf("expected 3 HTTPRoute candidates (route-a, route-b, extraDeploy.base-pm), got %d: %#v", len(subCands), subCands)
+	}
+	if subCands[0].Subchart != "nuc-native-gateway" || subCands[0].Collection != "httpRoutes" || subCands[0].Key != "route-a" {
+		t.Fatalf("expected route-a prioritized first, got %#v", subCands[0])
+	}
+	gw := subCands[0].Overlay["nuc-native-gateway"].(map[string]any)
+	if _, hasEnabled := gw["enabled"]; hasEnabled {
+		t.Fatalf("CUE #DisableBase should keep subchart enabled when route-a is adopted: %#v", gw)
+	}
+	routes := gw["httpRoutes"].(map[string]any)
+	if _, hasA := routes["route-a"]; hasA {
+		t.Fatalf("adopted route-a must not be nullified: %#v", routes)
+	}
+	if val, hasB := routes["route-b"]; !hasB || val != nil {
+		t.Fatalf("expected extraneous route-b nullified by #DisableBase: %#v", routes)
+	}
+	if _, hasExample := routes["__helm_docs_example__"]; hasExample {
+		t.Fatalf("reserved __helm_docs_example__ must not be emitted: %#v", routes)
+	}
+}
